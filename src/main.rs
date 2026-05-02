@@ -857,6 +857,12 @@ extern "system" fn tree_subclass(
                 SendMessageW(parent, WM_KEYDOWN, wp, lp);
                 return LRESULT(0);
             }
+            if (b'A' as u16..=b'Z' as u16).contains(&key)
+                && key != VK_F.0 && key != VK_B.0
+            {
+                SendMessageW(parent, WM_KEYDOWN, wp, lp);
+                return LRESULT(0);
+            }
             if key == VK_RETURN.0 || key == VK_SPACE.0 {
                 let sel = SendMessageW(
                     hwnd,
@@ -940,6 +946,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         } else if key == VK_B.0 {
                             app.toggle_tree(hwnd);
                             redraw = true;
+                        } else if (b'A' as u16..=b'Z' as u16).contains(&key) {
+                            if key != VK_F.0 && key != VK_B.0 && key != VK_S.0 {
+                                let ch = (key as u8) as char;
+                                let tag_name = app
+                                    .tag_store
+                                    .def_by_shortcut(ch)
+                                    .map(|d| d.name.clone());
+                                if let Some(name) = tag_name {
+                                    if let Some(p) = app.files.get(app.idx).cloned() {
+                                        app.tag_store.toggle(&p, &name);
+                                        let _ = app
+                                            .tag_store
+                                            .save_assignments(&tags::exe_dir());
+                                        redraw = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 });
