@@ -10,6 +10,7 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
@@ -125,6 +126,8 @@ struct App {
     tree_hwnd: Option<HWND>,
     tree_visible: bool,
     tag_store: tags::TagStore,
+    dwrite: IDWriteFactory,
+    text_format: IDWriteTextFormat,
 }
 
 impl App {
@@ -133,10 +136,30 @@ impl App {
             unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let wic: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+        let dwrite: IDWriteFactory = unsafe {
+            DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?
+        };
+        let text_format: IDWriteTextFormat = unsafe {
+            dwrite.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                13.0,
+                w!(""),
+            )?
+        };
+        unsafe {
+            text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        }
         let tag_store = tags::TagStore::load(&tags::exe_dir());
         let mut a = App {
             d2d,
             wic,
+            dwrite,
+            text_format,
             target: None,
             bitmap: None,
             files: vec![],
