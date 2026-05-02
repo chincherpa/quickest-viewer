@@ -11,13 +11,102 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const EXTS: &[&str] = &["jpg", "jpeg", "png"];
 const GENERIC_READ: GENERIC_ACCESS_RIGHTS = GENERIC_ACCESS_RIGHTS(0x80000000);
+
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
+
+struct NodeData {
+    path: PathBuf,
+    is_dir: bool,
+    populated: bool,
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn paths_eq(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
+unsafe fn tv_insert(
+    tree: HWND,
+    parent: HTREEITEM,
+    label: &str,
+    data: NodeData,
+    has_children: bool,
+) -> HTREEITEM {
+    let mut label_w = to_wide(label);
+    let boxed = Box::into_raw(Box::new(data)) as isize;
+    let item = TVITEMEXW {
+        mask: TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN,
+        pszText: PWSTR(label_w.as_mut_ptr()),
+        cchTextMax: label_w.len() as i32,
+        cChildren: TVITEMEXW_CHILDREN(if has_children { 1 } else { 0 }),
+        lParam: LPARAM(boxed),
+        ..Default::default()
+    };
+    let ins = TVINSERTSTRUCTW {
+        hParent: parent,
+        hInsertAfter: HTREEITEM(-1),
+        Anonymous: TVINSERTSTRUCTW_0 { itemex: item },
+    };
+    let res = SendMessageW(
+        tree,
+        TVM_INSERTITEMW,
+        WPARAM(0),
+        LPARAM(&ins as *const _ as isize),
+    );
+    HTREEITEM(res.0)
+}
+
+unsafe fn tv_get_data<'a>(tree: HWND, item: HTREEITEM) -> Option<&'a mut NodeData> {
+    let mut tvi = TVITEMW {
+        mask: TVIF_PARAM,
+        hItem: item,
+        ..Default::default()
+    };
+    let ok = SendMessageW(
+        tree,
+        TVM_GETITEMW,
+        WPARAM(0),
+        LPARAM(&mut tvi as *mut _ as isize),
+    );
+    if ok.0 == 0 || tvi.lParam.0 == 0 {
+        return None;
+    }
+    Some(&mut *(tvi.lParam.0 as *mut NodeData))
+}
+
+fn fixed_and_remote_drives() -> Vec<PathBuf> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{}:\\", letter);
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        let kind = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+        if kind == DRIVE_FIXED || kind == DRIVE_REMOTE {
+            out.push(PathBuf::from(&root));
+        }
+    }
+    out
+}
 
 struct App {
     d2d: ID2D1Factory,
@@ -31,6 +120,8 @@ struct App {
     pan: (f32, f32),
     drag: Option<(i32, i32, f32, f32)>,
     img: (f32, f32),
+    tree_hwnd: Option<HWND>,
+    tree_visible: bool,
 }
 
 impl App {
@@ -51,9 +142,186 @@ impl App {
             pan: (0.0, 0.0),
             drag: None,
             img: (0.0, 0.0),
+            tree_hwnd: None,
+            tree_visible: false,
         };
         a.scan_dir(path);
         Ok(a)
+    }
+
+    fn create_tree(&mut self, parent: HWND) -> Result<()> {
+        if self.tree_hwnd.is_some() {
+            return Ok(());
+        }
+        let class = w!("SysTreeView32");
+        let style = WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WINDOW_STYLE(
+                (TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS) as u32,
+            );
+        let hinst: HMODULE = unsafe { GetModuleHandleW(None)? };
+        let tree = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                PCWSTR::null(),
+                style,
+                0,
+                0,
+                300,
+                600,
+                parent,
+                None,
+                hinst,
+                None,
+            )?
+        };
+        self.tree_hwnd = Some(tree);
+
+        for drive in fixed_and_remote_drives() {
+            let label = drive.to_string_lossy().to_string();
+            unsafe {
+                let parent_item = tv_insert(
+                    tree,
+                    HTREEITEM(0),
+                    &label,
+                    NodeData {
+                        path: drive.clone(),
+                        is_dir: true,
+                        populated: false,
+                    },
+                    true,
+                );
+                tv_insert(
+                    tree,
+                    parent_item,
+                    "",
+                    NodeData {
+                        path: PathBuf::new(),
+                        is_dir: false,
+                        populated: true,
+                    },
+                    false,
+                );
+            }
+        }
+        unsafe {
+            let _ = SetWindowSubclass(tree, Some(tree_subclass), 0, 0);
+        }
+        Ok(())
+    }
+
+    fn populate_node(&mut self, item: HTREEITEM) {
+        let tree = match self.tree_hwnd {
+            Some(t) => t,
+            None => return,
+        };
+        let (path, already) = unsafe {
+            match tv_get_data(tree, item) {
+                Some(d) => (d.path.clone(), d.populated),
+                None => return,
+            }
+        };
+        if already {
+            return;
+        }
+
+        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&path) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if is_dir {
+                    folders.push(p);
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+                    .unwrap_or(false)
+                {
+                    files.push(p);
+                }
+            }
+        }
+        folders.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+        files.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+
+        unsafe {
+            let mut child = SendMessageW(
+                tree,
+                TVM_GETNEXTITEM,
+                WPARAM(TVGN_CHILD as usize),
+                LPARAM(item.0),
+            );
+            while child.0 != 0 {
+                let next = SendMessageW(
+                    tree,
+                    TVM_GETNEXTITEM,
+                    WPARAM(TVGN_NEXT as usize),
+                    LPARAM(child.0),
+                );
+                SendMessageW(tree, TVM_DELETEITEM, WPARAM(0), LPARAM(child.0));
+                child = next;
+            }
+        }
+
+        for folder in folders {
+            let label = folder
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            unsafe {
+                let h = tv_insert(
+                    tree,
+                    item,
+                    &label,
+                    NodeData {
+                        path: folder.clone(),
+                        is_dir: true,
+                        populated: false,
+                    },
+                    true,
+                );
+                tv_insert(
+                    tree,
+                    h,
+                    "",
+                    NodeData {
+                        path: PathBuf::new(),
+                        is_dir: false,
+                        populated: true,
+                    },
+                    false,
+                );
+            }
+        }
+        for file in files {
+            let label = file
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            unsafe {
+                tv_insert(
+                    tree,
+                    item,
+                    &label,
+                    NodeData {
+                        path: file,
+                        is_dir: false,
+                        populated: true,
+                    },
+                    false,
+                );
+            }
+        }
+
+        unsafe {
+            if let Some(d) = tv_get_data(tree, item) {
+                d.populated = true;
+            }
+        }
     }
 
     fn scan_dir(&mut self, path: &PathBuf) {
@@ -154,17 +422,31 @@ impl App {
         Ok(())
     }
 
-    fn render(&mut self, hwnd: HWND) -> Result<()> {
+    fn image_rect(&self, hwnd: HWND) -> RECT {
         let mut rc = RECT::default();
         unsafe {
-            GetClientRect(hwnd, &mut rc)?;
+            let _ = GetClientRect(hwnd, &mut rc);
         }
-        let cw = (rc.right - rc.left) as u32;
-        let ch = (rc.bottom - rc.top) as u32;
+        rc
+    }
+
+    fn render(&mut self, hwnd: HWND) -> Result<()> {
+        let mut full = RECT::default();
+        unsafe {
+            GetClientRect(hwnd, &mut full)?;
+        }
+        let fw = (full.right - full.left) as u32;
+        let fh = (full.bottom - full.top) as u32;
+        if fw == 0 || fh == 0 {
+            return Ok(());
+        }
+        let img_rc = self.image_rect(hwnd);
+        let cw = (img_rc.right - img_rc.left) as u32;
+        let ch = (img_rc.bottom - img_rc.top) as u32;
         if cw == 0 || ch == 0 {
             return Ok(());
         }
-        self.ensure_target(hwnd, cw, ch)?;
+        self.ensure_target(hwnd, fw, fh)?;
         if self.bitmap.is_none() {
             self.load_current()?;
         }
@@ -177,6 +459,13 @@ impl App {
                 b: 0.0,
                 a: 1.0,
             }));
+            let clip = D2D_RECT_F {
+                left: img_rc.left as f32,
+                top: img_rc.top as f32,
+                right: img_rc.right as f32,
+                bottom: img_rc.bottom as f32,
+            };
+            target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
             if let Some(bmp) = &self.bitmap {
                 let (iw, ih) = self.img;
                 let (cw_f, ch_f) = (cw as f32, ch as f32);
@@ -187,8 +476,8 @@ impl App {
                 };
                 let dw = iw * scale;
                 let dh = ih * scale;
-                let dx = (cw_f - dw) * 0.5 + self.pan.0;
-                let dy = (ch_f - dh) * 0.5 + self.pan.1;
+                let dx = (cw_f - dw) * 0.5 + self.pan.0 + img_rc.left as f32;
+                let dy = (ch_f - dh) * 0.5 + self.pan.1 + img_rc.top as f32;
                 let dest = D2D_RECT_F {
                     left: dx,
                     top: dy,
@@ -203,6 +492,7 @@ impl App {
                     None,
                 );
             }
+            target.PopAxisAlignedClip();
             let r = target.EndDraw(None, None);
             if r.is_err() {
                 self.target = None;
@@ -210,6 +500,162 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn load_path(&mut self, path: &PathBuf) {
+        self.scan_dir(path);
+        self.bitmap = None;
+    }
+
+    fn expand_to_path(&mut self, target: &PathBuf) {
+        let tree = match self.tree_hwnd {
+            Some(t) => t,
+            None => return,
+        };
+        let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.clone());
+        let mut components: Vec<PathBuf> = Vec::new();
+        {
+            let mut cur = canon.clone();
+            loop {
+                components.push(cur.clone());
+                match cur.parent() {
+                    Some(p) if p != cur.as_path() => cur = p.to_path_buf(),
+                    _ => break,
+                }
+            }
+        }
+        components.reverse();
+
+        let drive_root = match components.first().cloned() {
+            Some(d) => d,
+            None => return,
+        };
+
+        let mut current = unsafe {
+            SendMessageW(
+                tree,
+                TVM_GETNEXTITEM,
+                WPARAM(TVGN_ROOT as usize),
+                LPARAM(0),
+            )
+        };
+        let mut handle = HTREEITEM(0);
+        let mut found_root = false;
+        while current.0 != 0 {
+            let h = HTREEITEM(current.0);
+            let path_match = unsafe {
+                tv_get_data(tree, h)
+                    .map(|d| paths_eq(&d.path, &drive_root))
+                    .unwrap_or(false)
+            };
+            if path_match {
+                handle = h;
+                found_root = true;
+                break;
+            }
+            current = unsafe {
+                SendMessageW(
+                    tree,
+                    TVM_GETNEXTITEM,
+                    WPARAM(TVGN_NEXT as usize),
+                    LPARAM(current.0),
+                )
+            };
+        }
+        if !found_root {
+            return;
+        }
+
+        for comp in components.iter().skip(1) {
+            self.populate_node(handle);
+            unsafe {
+                SendMessageW(
+                    tree,
+                    TVM_EXPAND,
+                    WPARAM(TVE_EXPAND.0 as usize),
+                    LPARAM(handle.0),
+                );
+            }
+
+            let mut next_h: Option<HTREEITEM> = None;
+            let mut child = unsafe {
+                SendMessageW(
+                    tree,
+                    TVM_GETNEXTITEM,
+                    WPARAM(TVGN_CHILD as usize),
+                    LPARAM(handle.0),
+                )
+            };
+            while child.0 != 0 {
+                let h = HTREEITEM(child.0);
+                let m = unsafe {
+                    tv_get_data(tree, h)
+                        .map(|d| paths_eq(&d.path, comp))
+                        .unwrap_or(false)
+                };
+                if m {
+                    next_h = Some(h);
+                    break;
+                }
+                child = unsafe {
+                    SendMessageW(
+                        tree,
+                        TVM_GETNEXTITEM,
+                        WPARAM(TVGN_NEXT as usize),
+                        LPARAM(child.0),
+                    )
+                };
+            }
+            match next_h {
+                Some(h) => handle = h,
+                None => break,
+            }
+        }
+
+        unsafe {
+            SendMessageW(
+                tree,
+                TVM_SELECTITEM,
+                WPARAM(TVGN_CARET as usize),
+                LPARAM(handle.0),
+            );
+            SendMessageW(
+                tree,
+                TVM_ENSUREVISIBLE,
+                WPARAM(0),
+                LPARAM(handle.0),
+            );
+        }
+    }
+
+    fn toggle_tree(&mut self, parent: HWND) {
+        if self.tree_hwnd.is_none() {
+            if self.create_tree(parent).is_err() {
+                return;
+            }
+            self.tree_visible = true;
+        } else {
+            self.tree_visible = !self.tree_visible;
+            if let Some(t) = self.tree_hwnd {
+                unsafe {
+                    let _ = ShowWindow(
+                        t,
+                        if self.tree_visible { SW_SHOW } else { SW_HIDE },
+                    );
+                }
+            }
+        }
+        if self.tree_visible {
+            let cur = self.files.get(self.idx).cloned();
+            if let Some(p) = cur {
+                self.expand_to_path(&p);
+            }
+            if let Some(t) = self.tree_hwnd {
+                unsafe {
+                    let _ = SetFocus(t);
+                }
+            }
+        }
     }
 
     fn step(&mut self, dir: i32) {
@@ -232,6 +678,52 @@ thread_local! {
     static APP: RefCell<Option<App>> = RefCell::new(None);
 }
 
+extern "system" fn tree_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_CHAR {
+            // Swallow typeahead-search chars; WM_KEYDOWN already routed to parent.
+            return LRESULT(0);
+        }
+        if msg == WM_KEYDOWN {
+            let key = wp.0 as u16;
+            let parent = GetParent(hwnd).unwrap_or(HWND(std::ptr::null_mut()));
+            if key == VK_LEFT.0 || key == VK_RIGHT.0 || key == VK_ESCAPE.0 || key == VK_B.0 {
+                SendMessageW(parent, WM_KEYDOWN, wp, lp);
+                return LRESULT(0);
+            }
+            if key == VK_RETURN.0 || key == VK_SPACE.0 {
+                let sel = SendMessageW(
+                    hwnd,
+                    TVM_GETNEXTITEM,
+                    WPARAM(TVGN_CARET as usize),
+                    LPARAM(0),
+                );
+                if sel.0 != 0 {
+                    let h = HTREEITEM(sel.0);
+                    let is_dir = tv_get_data(hwnd, h).map(|d| d.is_dir).unwrap_or(false);
+                    if is_dir {
+                        SendMessageW(
+                            hwnd,
+                            TVM_EXPAND,
+                            WPARAM(TVE_TOGGLE.0 as usize),
+                            LPARAM(sel.0),
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -247,16 +739,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_SIZE => {
-                let w = (lp.0 & 0xFFFF) as u32;
                 let h = ((lp.0 >> 16) & 0xFFFF) as u32;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
-                        if let Some(t) = &app.target {
-                            let _ = t.Resize(&D2D_SIZE_U {
-                                width: w,
-                                height: h,
-                            });
+                        if let Some(t) = app.tree_hwnd {
+                            let _ = SetWindowPos(
+                                t,
+                                None,
+                                0,
+                                0,
+                                300,
+                                h as i32,
+                                SWP_NOZORDER,
+                            );
                         }
+                        app.target = None;
+                        app.bitmap = None;
                     }
                 });
                 let _ = InvalidateRect(hwnd, None, false);
@@ -280,6 +778,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         } else if key == VK_F.0 {
                             app.reset_fit();
                             redraw = true;
+                        } else if key == VK_B.0 {
+                            app.toggle_tree(hwnd);
+                            redraw = true;
                         }
                     }
                 });
@@ -296,8 +797,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
                         let cur = if app.fit {
-                            let mut rc = RECT::default();
-                            let _ = GetClientRect(hwnd, &mut rc);
+                            let rc = app.image_rect(hwnd);
                             let cw = (rc.right - rc.left) as f32;
                             let ch = (rc.bottom - rc.top) as f32;
                             (cw / app.img.0).min(ch / app.img.1).min(1.0)
@@ -354,6 +854,78 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_NOTIFY => {
+                let nmhdr = &*(lp.0 as *const NMHDR);
+                // TVN_DELETEITEM frees the lParam Box — must always run, even
+                // when APP is already borrowed (no APP access needed).
+                if nmhdr.code == TVN_DELETEITEMW {
+                    let nm = &*(lp.0 as *const NMTREEVIEWW);
+                    if nm.itemOld.lParam.0 != 0 {
+                        let _ = Box::from_raw(nm.itemOld.lParam.0 as *mut NodeData);
+                    }
+                    return LRESULT(0);
+                }
+                let tree_opt = APP.with(|a| {
+                    a.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().and_then(|app| app.tree_hwnd))
+                });
+                let mut redraw = false;
+                if let Some(tree) = tree_opt {
+                    if nmhdr.hwndFrom == tree {
+                        match nmhdr.code {
+                            TVN_ITEMEXPANDINGW => {
+                                let nm = &*(lp.0 as *const NMTREEVIEWW);
+                                if nm.action == NM_TREEVIEW_ACTION(TVE_EXPAND.0) {
+                                    let item = nm.itemNew.hItem;
+                                    APP.with(|a| {
+                                        if let Ok(mut b) = a.try_borrow_mut() {
+                                            if let Some(app) = b.as_mut() {
+                                                app.populate_node(item);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            TVN_SELCHANGEDW => {
+                                let nm = &*(lp.0 as *const NMTREEVIEWW);
+                                let item = nm.itemNew.hItem;
+                                let payload =
+                                    tv_get_data(tree, item).map(|d| (d.path.clone(), d.is_dir));
+                                if let Some((p, false)) = payload {
+                                    let is_img = p
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+                                        .unwrap_or(false);
+                                    if is_img {
+                                        APP.with(|a| {
+                                            if let Ok(mut b) = a.try_borrow_mut() {
+                                                if let Some(app) = b.as_mut() {
+                                                    let same = app
+                                                        .files
+                                                        .get(app.idx)
+                                                        .map(|c| paths_eq(c, &p))
+                                                        .unwrap_or(false);
+                                                    if !same {
+                                                        app.load_path(&p);
+                                                        redraw = true;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if redraw {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
@@ -377,6 +949,14 @@ fn main() -> Result<()> {
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    unsafe {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_TREEVIEW_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
     }
 
     let app = App::new(&path)?;
@@ -407,7 +987,7 @@ fn main() -> Result<()> {
             WINDOW_EX_STYLE(0),
             class_name,
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1024,
