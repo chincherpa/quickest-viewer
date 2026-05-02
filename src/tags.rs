@@ -178,9 +178,6 @@ fn atomic_write(target: &Path, data: &[u8]) -> io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
     }
-    if target.exists() {
-        let _ = fs::remove_file(target);
-    }
     fs::rename(&tmp, target)
 }
 
