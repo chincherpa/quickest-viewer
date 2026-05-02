@@ -124,6 +124,7 @@ struct App {
     img: (f32, f32),
     tree_hwnd: Option<HWND>,
     tree_visible: bool,
+    tag_store: tags::TagStore,
 }
 
 impl App {
@@ -132,6 +133,7 @@ impl App {
             unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let wic: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+        let tag_store = tags::TagStore::load(&tags::exe_dir());
         let mut a = App {
             d2d,
             wic,
@@ -146,6 +148,7 @@ impl App {
             img: (0.0, 0.0),
             tree_hwnd: None,
             tree_visible: false,
+            tag_store,
         };
         a.scan_dir(path);
         Ok(a)
