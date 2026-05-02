@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod tags;
+
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
