@@ -478,6 +478,116 @@ impl App {
         rc
     }
 
+    fn draw_flyout(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        img_rc: RECT,
+    ) -> Result<()> {
+        let path = match self.files.get(self.idx) {
+            Some(p) => p.clone(),
+            None => return Ok(()),
+        };
+        let pills = self.tag_store.tags_for(&path);
+        if pills.is_empty() {
+            return Ok(());
+        }
+
+        let pad_x = 8.0_f32;
+        let pad_y = 4.0_f32;
+        let pill_h = 24.0_f32;
+        let gap = 6.0_f32;
+        let outer_pad = 8.0_f32;
+
+        let mut widths: Vec<f32> = Vec::with_capacity(pills.len());
+        for tag in &pills {
+            let w_chars: Vec<u16> = tag.name.encode_utf16().collect();
+            let layout = unsafe {
+                self.dwrite.CreateTextLayout(
+                    &w_chars,
+                    &self.text_format,
+                    1000.0,
+                    pill_h,
+                )?
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut metrics)? };
+            widths.push(metrics.width.ceil() + pad_x * 2.0);
+        }
+        let total_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0).max(0.0);
+        let bg_w = total_w + outer_pad * 2.0;
+        let bg_h = pill_h + outer_pad * 2.0;
+
+        let cx = (img_rc.left + img_rc.right) as f32 * 0.5;
+        let bg_left = (cx - bg_w * 0.5).max(img_rc.left as f32 + 4.0);
+        let bg_top = img_rc.top as f32 + 10.0;
+        let bg_right = (bg_left + bg_w).min(img_rc.right as f32 - 4.0);
+        let bg_bottom = bg_top + bg_h;
+
+        unsafe {
+            let bg_brush = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 0.078, g: 0.078, b: 0.078, a: 0.85 },
+                None,
+            )?;
+            let bg_rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bg_left,
+                    top: bg_top,
+                    right: bg_right,
+                    bottom: bg_bottom,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            target.FillRoundedRectangle(&bg_rect, &bg_brush);
+
+            let text_brush = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                None,
+            )?;
+
+            let mut x = bg_left + outer_pad;
+            let pill_top = bg_top + outer_pad;
+            for (tag, &w) in pills.iter().zip(widths.iter()) {
+                let r = ((tag.color >> 16) & 0xFF) as f32 / 255.0;
+                let g = ((tag.color >> 8) & 0xFF) as f32 / 255.0;
+                let b = (tag.color & 0xFF) as f32 / 255.0;
+                let pill_brush = target.CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r, g, b, a: 1.0 },
+                    None,
+                )?;
+                let pill_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: pill_top,
+                        right: x + w,
+                        bottom: pill_top + pill_h,
+                    },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                target.FillRoundedRectangle(&pill_rect, &pill_brush);
+
+                let w_chars: Vec<u16> = tag.name.encode_utf16().collect();
+                let layout_rect = D2D_RECT_F {
+                    left: x + pad_x,
+                    top: pill_top + pad_y,
+                    right: x + w - pad_x,
+                    bottom: pill_top + pill_h - pad_y,
+                };
+                target.DrawText(
+                    &w_chars,
+                    &self.text_format,
+                    &layout_rect,
+                    &text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                x += w + gap;
+            }
+        }
+        Ok(())
+    }
+
     fn render(&mut self, hwnd: HWND) -> Result<()> {
         let mut full = RECT::default();
         unsafe {
@@ -539,6 +649,7 @@ impl App {
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
+                let _ = self.draw_flyout(target, img_rc);
             }
             target.PopAxisAlignedClip();
             let r = target.EndDraw(None, None);
