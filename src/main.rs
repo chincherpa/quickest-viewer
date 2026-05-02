@@ -156,10 +156,7 @@ impl App {
         let class = w!("SysTreeView32");
         let style = WS_CHILD
             | WS_VISIBLE
-            | WS_BORDER
-            | WINDOW_STYLE(
-                (TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS) as u32,
-            );
+            | WINDOW_STYLE((TVS_HASBUTTONS | TVS_SHOWSELALWAYS) as u32);
         let hinst: HMODULE = unsafe { GetModuleHandleW(None)? };
         let tree = unsafe {
             CreateWindowExW(
@@ -178,6 +175,29 @@ impl App {
             )?
         };
         self.tree_hwnd = Some(tree);
+
+        unsafe {
+            let _ = SetWindowTheme(tree, w!("DarkMode_Explorer"), PCWSTR::null());
+            // 0x00BBGGRR — bg #1e1e1e, text #d4d4d4
+            SendMessageW(
+                tree,
+                TVM_SETBKCOLOR,
+                WPARAM(0),
+                LPARAM(0x001e1e1e),
+            );
+            SendMessageW(
+                tree,
+                TVM_SETTEXTCOLOR,
+                WPARAM(0),
+                LPARAM(0x00d4d4d4),
+            );
+            SendMessageW(
+                tree,
+                TVM_SETEXTENDEDSTYLE,
+                WPARAM(TVS_EX_DOUBLEBUFFER as usize),
+                LPARAM(TVS_EX_DOUBLEBUFFER as isize),
+            );
+        }
 
         for drive in fixed_and_remote_drives() {
             let label = drive.to_string_lossy().to_string();
