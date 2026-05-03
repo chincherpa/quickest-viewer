@@ -20,3 +20,4 @@ Desktop.ini
 
 # Claude
 .claude/settings.local.json
+.superpowers/

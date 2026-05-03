@@ -1,0 +1,14 @@
+Bericht fertig + committed.                                                                                                                                         
+                                                                                   
+  Stand:                                                                                                                                                              
+  - T1–T5 fertig (commits + reviews)                                               
+  - T6 Code im Working Tree, uncommitted/unbuilt/unreviewed                                                                                                           
+  - T7–T11 offen                                                                                                                                                      
+  - Handoff docs/superpowers/handoff/2026-05-02-tag-feature-handoff.md aktualisiert (commit 7a7d8e8)
+  - Memory-Datei project_tag_feature.md aktualisiert                                                                                                                  
+                                                                                                                                                                      
+  Nächste Session zuerst tun:
+1. Handoff @docs/superpowers/handoff/2026-05-02-tag-feature-handoff.md lesen                                                                                                                                                    
+2. git diff src/main.rs prüfen → cargo build → committen als feat: toggle tag assignments via shortcut keys
+3. T6 spec-review + quality-review
+4. T7 weiter

@@ -16,7 +16,7 @@ const ID_COLOR_BTN: i32 = 2003;
 const ID_OK: i32 = 2004;
 const ID_CANCEL: i32 = 2005;
 
-const RESERVED: &[char] = &['F', 'B', 'S'];
+const RESERVED: &[char] = &['Q', 'B', 'S'];
 
 thread_local! {
     static CURRENT: RefCell<Option<TagDef>> = RefCell::new(None);

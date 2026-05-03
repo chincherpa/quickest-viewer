@@ -861,7 +861,7 @@ extern "system" fn tree_subclass(
                 return LRESULT(0);
             }
             if (b'A' as u16..=b'Z' as u16).contains(&key)
-                && key != VK_F.0 && key != VK_B.0
+                && key != VK_Q.0 && key != VK_B.0
             {
                 SendMessageW(parent, WM_KEYDOWN, wp, lp);
                 return LRESULT(0);
@@ -944,7 +944,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         } else if key == VK_RIGHT.0 {
                             app.step(1);
                             redraw = true;
-                        } else if key == VK_F.0 {
+                        } else if key == VK_Q.0 {
                             app.reset_fit();
                             redraw = true;
                         } else if key == VK_B.0 {
@@ -953,7 +953,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         } else if key == VK_S.0 {
                             open_settings = true;
                         } else if (b'A' as u16..=b'Z' as u16).contains(&key) {
-                            if key != VK_F.0 && key != VK_B.0 && key != VK_S.0 {
+                            if key != VK_Q.0 && key != VK_B.0 && key != VK_S.0 {
                                 let ch = (key as u8) as char;
                                 let tag_name = app
                                     .tag_store
