@@ -833,6 +833,14 @@ impl App {
         self.fit = true;
         self.pan = (0.0, 0.0);
     }
+
+    fn open_settings(&mut self, hwnd: HWND) {
+        let current = self.tag_store.defs.clone();
+        if let Some(new_defs) = settings::show(hwnd, &current) {
+            self.tag_store.defs = new_defs;
+            let _ = self.tag_store.save_defs(&tags::exe_dir());
+        }
+    }
 }
 
 thread_local! {
@@ -947,6 +955,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             redraw = true;
                         } else if key == VK_B.0 {
                             app.toggle_tree(hwnd);
+                            redraw = true;
+                        } else if key == VK_S.0 {
+                            app.open_settings(hwnd);
                             redraw = true;
                         } else if (b'A' as u16..=b'Z' as u16).contains(&key) {
                             if key != VK_F.0 && key != VK_B.0 && key != VK_S.0 {
