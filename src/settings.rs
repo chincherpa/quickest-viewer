@@ -281,9 +281,7 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                             });
                             if let Some(msg) = err {
                                 let w = to_wide(msg);
-                                unsafe {
-                                    MessageBoxW(hwnd, PCWSTR(w.as_ptr()), w!("Tag"), MB_OK | MB_ICONWARNING);
-                                }
+                                MessageBoxW(hwnd, PCWSTR(w.as_ptr()), w!("Tag"), MB_OK | MB_ICONWARNING);
                             } else {
                                 EDITED.with(|e| {
                                     if let Some(defs) = e.borrow_mut().as_mut() {
@@ -308,9 +306,7 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                                     });
                                     if let Some(msg) = err {
                                         let w = to_wide(msg);
-                                        unsafe {
-                                            MessageBoxW(hwnd, PCWSTR(w.as_ptr()), w!("Tag"), MB_OK | MB_ICONWARNING);
-                                        }
+                                        MessageBoxW(hwnd, PCWSTR(w.as_ptr()), w!("Tag"), MB_OK | MB_ICONWARNING);
                                     } else {
                                         EDITED.with(|e| {
                                             if let Some(defs) = e.borrow_mut().as_mut() {
