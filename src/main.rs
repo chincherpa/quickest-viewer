@@ -129,6 +129,7 @@ struct App {
     tree_hwnd: Option<HWND>,
     tree_visible: bool,
     tag_store: tags::TagStore,
+    settings: app_settings::AppSettings,
     dwrite: IDWriteFactory,
     text_format: IDWriteTextFormat,
 }
@@ -158,6 +159,7 @@ impl App {
             text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         }
         let tag_store = tags::TagStore::load(&tags::exe_dir());
+        let settings = app_settings::AppSettings::load(&tags::exe_dir());
         let mut a = App {
             d2d,
             wic,
@@ -175,6 +177,7 @@ impl App {
             tree_hwnd: None,
             tree_visible: false,
             tag_store,
+            settings,
         };
         a.scan_dir(path);
         Ok(a)
