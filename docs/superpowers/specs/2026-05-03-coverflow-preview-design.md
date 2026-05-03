@@ -46,8 +46,9 @@ Identical to current app behavior: main image fills client area minus tree panel
 
 ### Tag Markers on Previews
 
-- Side previews render the same tag markers as the main image, scaled down proportionally to the preview size
-- Markers load with the neighbor bitmap (post-paint, deferred)
+- Side previews render colored **dots** (one per tag) in the top-right corner of each preview slot — no text, no pill shape
+- Dots are screen-space (not skewed with the tilted bitmap) so they stay readable
+- Dot rendering depends on the neighbor bitmap being loaded (so dots appear after first-paint, deferred along with the bitmap)
 
 ### Tree Panel (`B`)
 
@@ -165,9 +166,9 @@ Next side uses `skew(0.0, -angle_rad)` and a mirrored translate so the tilted bi
 
 Plan implementation with Option A. Decision on B happens after first visual prototype in implementation phase.
 
-### Tag marker scaling on previews
+### Tag dots on previews
 
-Markers on side previews use the same screen radius as on the main image, multiplied by the preview-to-main scale factor (≈ `prev_rect.width / main_rect.width`, around 0.33). Marker positions transform with the same skew matrix used for the bitmap.
+The main image renders full tag pills (text + colored chip) via `draw_flyout`. Side previews are too small for legible text. Instead they render one **colored dot** per tag (radius ~5 px, color = tag color), stacked vertically along the top-right corner of the preview slot. Dots are *not* skewed with the bitmap — they sit on top in screen-space so they stay readable. If more dots than fit in the slot height, the excess is silently truncated.
 
 ## Edge Cases
 
