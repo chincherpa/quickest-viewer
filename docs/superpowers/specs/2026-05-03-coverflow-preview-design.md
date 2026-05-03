@@ -29,7 +29,7 @@ Identical to current app behavior: main image fills client area minus tree panel
 ### Toggle
 
 - New shortcut **`C`** toggles coverflow on/off
-- Setting persists in `settings.json` as `coverflow_enabled: bool`
+- Setting persists in `app_settings.json` as `coverflow_enabled: bool`
 - Default: `true` (feature on by default)
 - Reserved letters become `['Q', 'B', 'S', 'C']` — F remains free for tags
 
@@ -93,7 +93,7 @@ next_img: (f32, f32),
 neighbors_dirty: bool,              // true if main changed and neighbors not yet loaded
 ```
 
-### Settings (`settings.json`)
+### Settings (`app_settings.json`)
 
 ```json
 {
