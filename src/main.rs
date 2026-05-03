@@ -660,6 +660,45 @@ impl App {
         self.compute_layout(hwnd).main_rect
     }
 
+    fn draw_tag_dots(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        rect: RECT,
+        image_path: &std::path::Path,
+    ) -> Result<()> {
+        let tags = self.tag_store.tags_for(image_path);
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let radius = 5.0_f32;
+        let gap = 4.0_f32;
+        let margin = 6.0_f32;
+        let cx = rect.right as f32 - margin - radius;
+        let mut cy = rect.top as f32 + margin + radius;
+        unsafe {
+            for tag in tags {
+                let r = ((tag.color >> 16) & 0xFF) as f32 / 255.0;
+                let g = ((tag.color >> 8) & 0xFF) as f32 / 255.0;
+                let b = (tag.color & 0xFF) as f32 / 255.0;
+                let brush = target.CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r, g, b, a: 1.0 },
+                    None,
+                )?;
+                let ellipse = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                target.FillEllipse(&ellipse, &brush);
+                cy += radius * 2.0 + gap;
+                if cy + radius > rect.bottom as f32 - margin {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn draw_flyout(
         &self,
         target: &ID2D1HwndRenderTarget,
@@ -815,9 +854,19 @@ impl App {
             if self.settings.coverflow_enabled {
                 if let Some(prev) = &self.prev_bitmap {
                     self.draw_side_preview(target, prev, self.prev_img, layout.prev_rect, true);
+                    if self.idx > 0 {
+                        if let Some(p) = self.files.get(self.idx - 1) {
+                            let p = p.clone();
+                            let _ = self.draw_tag_dots(target, layout.prev_rect, &p);
+                        }
+                    }
                 }
                 if let Some(next) = &self.next_bitmap {
                     self.draw_side_preview(target, next, self.next_img, layout.next_rect, false);
+                    if let Some(p) = self.files.get(self.idx + 1) {
+                        let p = p.clone();
+                        let _ = self.draw_tag_dots(target, layout.next_rect, &p);
+                    }
                 }
             }
             if let Some(bmp) = &self.bitmap {
