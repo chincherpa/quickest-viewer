@@ -3,6 +3,7 @@
 mod tags;
 mod settings;
 mod settings_edit;
+mod app_settings;
 
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
