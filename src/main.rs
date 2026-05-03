@@ -33,6 +33,10 @@ const GENERIC_READ: GENERIC_ACCESS_RIGHTS = GENERIC_ACCESS_RIGHTS(0x80000000);
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
 
+fn pt_in_rect(x: i32, y: i32, r: &RECT) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
 struct NodeData {
     path: PathBuf,
     is_dir: bool,
@@ -1288,12 +1292,58 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_LBUTTONDOWN => {
                 let x = (lp.0 & 0xFFFF) as i16 as i32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut handled = false;
+                let mut redraw = false;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
-                        app.drag = Some((x, y, app.pan.0, app.pan.1));
+                        if app.settings.coverflow_enabled {
+                            let layout = app.compute_layout(hwnd);
+                            if pt_in_rect(x, y, &layout.prev_rect) && app.idx > 0 {
+                                app.step(-1);
+                                handled = true;
+                                redraw = true;
+                            } else if pt_in_rect(x, y, &layout.next_rect)
+                                && app.idx + 1 < app.files.len()
+                            {
+                                app.step(1);
+                                handled = true;
+                                redraw = true;
+                            }
+                        }
+                        if !handled {
+                            app.drag = Some((x, y, app.pan.0, app.pan.1));
+                        }
                     }
                 });
-                SetCapture(hwnd);
+                if !handled {
+                    SetCapture(hwnd);
+                }
+                if redraw {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                let x = (lp.0 & 0xFFFF) as i16 as i32;
+                let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut redraw = false;
+                APP.with(|a| {
+                    if let Some(app) = a.borrow_mut().as_mut() {
+                        if app.settings.coverflow_enabled {
+                            let layout = app.compute_layout(hwnd);
+                            if pt_in_rect(x, y, &layout.prev_rect)
+                                || pt_in_rect(x, y, &layout.next_rect)
+                            {
+                                app.settings.coverflow_enabled = false;
+                                let _ = app.settings.save(&tags::exe_dir());
+                                redraw = true;
+                            }
+                        }
+                    }
+                });
+                if redraw {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -1439,7 +1489,7 @@ fn main() -> Result<()> {
         let hinst: HMODULE = GetModuleHandleW(None)?;
         let class_name = w!("qvWindow");
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
