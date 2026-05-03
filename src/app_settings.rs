@@ -35,7 +35,7 @@ impl AppSettings {
 
     pub fn save(&self, exe_dir: &Path) -> io::Result<()> {
         let json = serde_json::to_string_pretty(self)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(io::Error::other)?;
         atomic_write(&exe_dir.join("app_settings.json"), json.as_bytes())
     }
 }
