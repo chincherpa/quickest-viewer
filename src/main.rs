@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod tags;
+mod settings;
+mod settings_edit;
 
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
