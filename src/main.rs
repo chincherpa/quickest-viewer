@@ -834,13 +834,6 @@ impl App {
         self.pan = (0.0, 0.0);
     }
 
-    fn open_settings(&mut self, hwnd: HWND) {
-        let current = self.tag_store.defs.clone();
-        if let Some(new_defs) = settings::show(hwnd, &current) {
-            self.tag_store.defs = new_defs;
-            let _ = self.tag_store.save_defs(&tags::exe_dir());
-        }
-    }
 }
 
 thread_local! {
@@ -940,6 +933,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let key = wp.0 as u16;
                 let mut redraw = false;
                 let mut close = false;
+                let mut open_settings = false;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
                         if key == VK_ESCAPE.0 {
@@ -957,8 +951,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             app.toggle_tree(hwnd);
                             redraw = true;
                         } else if key == VK_S.0 {
-                            app.open_settings(hwnd);
-                            redraw = true;
+                            open_settings = true;
                         } else if (b'A' as u16..=b'Z' as u16).contains(&key) {
                             if key != VK_F.0 && key != VK_B.0 && key != VK_S.0 {
                                 let ch = (key as u8) as char;
@@ -979,6 +972,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                 });
+                if open_settings {
+                    // Run modal outside the APP borrow so nested message-pump
+                    // re-entries (WM_PAINT/WM_SIZE) can re-borrow APP without panic.
+                    let current = APP.with(|a| {
+                        a.borrow().as_ref().map(|app| app.tag_store.defs.clone())
+                    });
+                    if let Some(current) = current {
+                        if let Some(new_defs) = settings::show(hwnd, &current) {
+                            APP.with(|a| {
+                                if let Some(app) = a.borrow_mut().as_mut() {
+                                    app.tag_store.defs = new_defs;
+                                    let _ = app.tag_store.save_defs(&tags::exe_dir());
+                                }
+                            });
+                        }
+                        redraw = true;
+                    }
+                }
                 if close {
                     let _ = DestroyWindow(hwnd);
                 }
