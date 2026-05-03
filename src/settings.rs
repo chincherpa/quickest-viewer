@@ -27,6 +27,25 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn duplicate_check(
+    defs: &[TagDef],
+    candidate: &TagDef,
+    skip_index: Option<usize>,
+) -> Option<&'static str> {
+    for (i, d) in defs.iter().enumerate() {
+        if Some(i) == skip_index {
+            continue;
+        }
+        if d.name.eq_ignore_ascii_case(&candidate.name) {
+            return Some("Name bereits vergeben.");
+        }
+        if d.shortcut == candidate.shortcut {
+            return Some("Shortcut bereits vergeben.");
+        }
+    }
+    None
+}
+
 pub fn show(parent: HWND, current: &[TagDef]) -> Option<Vec<TagDef>> {
     EDITED.with(|e| *e.borrow_mut() = Some(current.to_vec()));
     SAVED.with(|s| *s.borrow_mut() = false);
@@ -255,31 +274,51 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 match id {
                     ID_ADD => {
                         if let Some(new_def) = crate::settings_edit::show(hwnd, None) {
-                            EDITED.with(|e| {
-                                if let Some(defs) = e.borrow_mut().as_mut() {
-                                    defs.push(new_def);
-                                }
+                            let err = EDITED.with(|e| {
+                                e.borrow()
+                                    .as_ref()
+                                    .and_then(|v| duplicate_check(v, &new_def, None))
                             });
-                            refresh_list(hwnd);
+                            if let Some(msg) = err {
+                                let w = to_wide(msg);
+                                unsafe {
+                                    MessageBoxW(hwnd, PCWSTR(w.as_ptr()), w!("Tag"), MB_OK | MB_ICONWARNING);
+                                }
+                            } else {
+                                EDITED.with(|e| {
+                                    if let Some(defs) = e.borrow_mut().as_mut() {
+                                        defs.push(new_def);
+                                    }
+                                });
+                                refresh_list(hwnd);
+                            }
                         }
                     }
                     ID_EDIT => {
                         if let Some(idx) = selected_index(hwnd) {
                             let cur = EDITED.with(|e| {
-                                e.borrow()
-                                    .as_ref()
-                                    .and_then(|v| v.get(idx).cloned())
+                                e.borrow().as_ref().and_then(|v| v.get(idx).cloned())
                             });
                             if let Some(c) = cur {
-                                if let Some(updated) =
-                                    crate::settings_edit::show(hwnd, Some(c))
-                                {
-                                    EDITED.with(|e| {
-                                        if let Some(defs) = e.borrow_mut().as_mut() {
-                                            defs[idx] = updated;
-                                        }
+                                if let Some(updated) = crate::settings_edit::show(hwnd, Some(c)) {
+                                    let err = EDITED.with(|e| {
+                                        e.borrow()
+                                            .as_ref()
+                                            .and_then(|v| duplicate_check(v, &updated, Some(idx)))
                                     });
-                                    refresh_list(hwnd);
+                                    if let Some(msg) = err {
+                                        let w = to_wide(msg);
+                                        unsafe {
+                                            MessageBoxW(hwnd, PCWSTR(w.as_ptr()), w!("Tag"), MB_OK | MB_ICONWARNING);
+                                        }
+                                    } else {
+                                        EDITED.with(|e| {
+                                            if let Some(defs) = e.borrow_mut().as_mut() {
+                                                defs[idx] = updated;
+                                            }
+                                        });
+                                        refresh_list(hwnd);
+                                    }
                                 }
                             }
                         }
