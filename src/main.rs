@@ -26,6 +26,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const EXTS: &[&str] = &["jpg", "jpeg", "png"];
+const WM_USER_LOAD_NEIGHBORS: u32 = WM_USER + 1;
 const GENERIC_READ: GENERIC_ACCESS_RIGHTS = GENERIC_ACCESS_RIGHTS(0x80000000);
 
 const DRIVE_FIXED: u32 = 3;
@@ -137,6 +138,11 @@ struct App {
     tree_visible: bool,
     tag_store: tags::TagStore,
     settings: app_settings::AppSettings,
+    prev_bitmap: Option<ID2D1Bitmap>,
+    prev_img: (f32, f32),
+    next_bitmap: Option<ID2D1Bitmap>,
+    next_img: (f32, f32),
+    neighbors_dirty: bool,
     dwrite: IDWriteFactory,
     text_format: IDWriteTextFormat,
 }
@@ -185,6 +191,11 @@ impl App {
             tree_visible: false,
             tag_store,
             settings,
+            prev_bitmap: None,
+            prev_img: (0.0, 0.0),
+            next_bitmap: None,
+            next_img: (0.0, 0.0),
+            neighbors_dirty: true,
         };
         a.scan_dir(path);
         Ok(a)
@@ -455,6 +466,69 @@ impl App {
         Ok(())
     }
 
+    fn load_neighbor(&self, idx: usize) -> Option<(ID2D1Bitmap, (f32, f32))> {
+        let path = self.files.get(idx)?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let decoder = unsafe {
+            self.wic.CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+        }
+        .ok()?;
+        let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+        let conv: IWICFormatConverter = unsafe { self.wic.CreateFormatConverter() }.ok()?;
+        let src: IWICBitmapSource = frame.cast().ok()?;
+        unsafe {
+            conv.Initialize(
+                &src,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )
+            .ok()?;
+        }
+        let mut w = 0u32;
+        let mut h = 0u32;
+        unsafe {
+            conv.GetSize(&mut w, &mut h).ok()?;
+        }
+        let target = self.target.as_ref()?;
+        let conv_src: IWICBitmapSource = conv.cast().ok()?;
+        let bmp = unsafe { target.CreateBitmapFromWicBitmap(&conv_src, None) }.ok()?;
+        Some((bmp, (w as f32, h as f32)))
+    }
+
+    fn load_neighbors(&mut self) {
+        self.prev_bitmap = None;
+        self.next_bitmap = None;
+        if !self.settings.coverflow_enabled {
+            self.neighbors_dirty = false;
+            return;
+        }
+        if self.idx > 0 {
+            if let Some((bmp, dim)) = self.load_neighbor(self.idx - 1) {
+                self.prev_bitmap = Some(bmp);
+                self.prev_img = dim;
+            }
+        }
+        if self.idx + 1 < self.files.len() {
+            if let Some((bmp, dim)) = self.load_neighbor(self.idx + 1) {
+                self.next_bitmap = Some(bmp);
+                self.next_img = dim;
+            }
+        }
+        self.neighbors_dirty = false;
+    }
+
     fn ensure_target(&mut self, hwnd: HWND, w: u32, h: u32) -> Result<()> {
         if self.target.is_some() {
             return Ok(());
@@ -704,6 +778,14 @@ impl App {
             if r.is_err() {
                 self.target = None;
                 self.bitmap = None;
+                self.prev_bitmap = None;
+                self.next_bitmap = None;
+                self.neighbors_dirty = true;
+            }
+        }
+        if self.neighbors_dirty && self.bitmap.is_some() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_USER_LOAD_NEIGHBORS, WPARAM(0), LPARAM(0));
             }
         }
         Ok(())
@@ -873,6 +955,9 @@ impl App {
         let i = (self.idx as i32 + dir).rem_euclid(n);
         self.idx = i as usize;
         self.bitmap = None;
+        self.prev_bitmap = None;
+        self.next_bitmap = None;
+        self.neighbors_dirty = true;
     }
 
     fn reset_fit(&mut self) {
@@ -975,6 +1060,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            m if m == WM_USER_LOAD_NEIGHBORS => {
+                APP.with(|a| {
+                    if let Some(app) = a.borrow_mut().as_mut() {
+                        app.load_neighbors();
+                    }
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
             WM_KEYDOWN => {
                 let key = wp.0 as u16;
                 let mut redraw = false;
