@@ -10,6 +10,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use windows::core::*;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -529,6 +530,65 @@ impl App {
         self.neighbors_dirty = false;
     }
 
+    fn draw_side_preview(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        bmp: &ID2D1Bitmap,
+        img_dim: (f32, f32),
+        rect: RECT,
+        is_left: bool,
+    ) {
+        let rw = (rect.right - rect.left) as f32;
+        let rh = (rect.bottom - rect.top) as f32;
+        if rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
+        let (iw, ih) = img_dim;
+        if iw <= 0.0 || ih <= 0.0 {
+            return;
+        }
+        let scale = (rw / iw).min(rh / ih).min(1.0) * 0.85;
+        let dw = iw * scale;
+        let dh = ih * scale;
+        let cx = rect.left as f32 + rw * 0.5;
+        let cy = rect.top as f32 + rh * 0.5;
+        let dest = D2D_RECT_F {
+            left: cx - dw * 0.5,
+            top: cy - dh * 0.5,
+            right: cx + dw * 0.5,
+            bottom: cy + dh * 0.5,
+        };
+        let angle_rad = (if is_left { 6.0f32 } else { -6.0f32 }).to_radians();
+        let t = angle_rad.tan();
+        let skew = Matrix3x2 {
+            M11: 1.0,
+            M12: t,
+            M21: 0.0,
+            M22: 1.0,
+            M31: 0.0,
+            M32: -cx * t,
+        };
+        let identity = Matrix3x2 {
+            M11: 1.0,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.0,
+            M31: 0.0,
+            M32: 0.0,
+        };
+        unsafe {
+            target.SetTransform(&skew);
+            target.DrawBitmap(
+                bmp,
+                Some(&dest),
+                0.65,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+            target.SetTransform(&identity);
+        }
+    }
+
     fn ensure_target(&mut self, hwnd: HWND, w: u32, h: u32) -> Result<()> {
         if self.target.is_some() {
             return Ok(());
@@ -739,13 +799,27 @@ impl App {
                 b: 0.0,
                 a: 1.0,
             }));
+            let clip_rc = if self.settings.coverflow_enabled {
+                full
+            } else {
+                img_rc
+            };
             let clip = D2D_RECT_F {
-                left: img_rc.left as f32,
-                top: img_rc.top as f32,
-                right: img_rc.right as f32,
-                bottom: img_rc.bottom as f32,
+                left: clip_rc.left as f32,
+                top: clip_rc.top as f32,
+                right: clip_rc.right as f32,
+                bottom: clip_rc.bottom as f32,
             };
             target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            let layout = self.compute_layout(hwnd);
+            if self.settings.coverflow_enabled {
+                if let Some(prev) = &self.prev_bitmap {
+                    self.draw_side_preview(target, prev, self.prev_img, layout.prev_rect, true);
+                }
+                if let Some(next) = &self.next_bitmap {
+                    self.draw_side_preview(target, next, self.next_img, layout.next_rect, false);
+                }
+            }
             if let Some(bmp) = &self.bitmap {
                 let (iw, ih) = self.img;
                 let (cw_f, ch_f) = (cw as f32, ch as f32);
