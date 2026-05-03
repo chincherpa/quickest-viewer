@@ -4,12 +4,11 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::*;
-use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::tags::{self, TagDef};
+use crate::tags::TagDef;
 
 const ID_LIST: i32 = 1001;
 const ID_ADD: i32 = 1002;
