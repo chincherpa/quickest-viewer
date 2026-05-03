@@ -114,6 +114,13 @@ fn fixed_and_remote_drives() -> Vec<PathBuf> {
     out
 }
 
+#[derive(Clone, Copy)]
+struct Layout {
+    main_rect: RECT,
+    prev_rect: RECT,
+    next_rect: RECT,
+}
+
 struct App {
     d2d: ID2D1Factory,
     wic: IWICImagingFactory,
@@ -476,12 +483,47 @@ impl App {
         Ok(())
     }
 
-    fn image_rect(&self, hwnd: HWND) -> RECT {
-        let mut rc = RECT::default();
+    fn compute_layout(&self, hwnd: HWND) -> Layout {
+        let mut full = RECT::default();
         unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
+            let _ = GetClientRect(hwnd, &mut full);
         }
-        rc
+        if !self.settings.coverflow_enabled {
+            return Layout {
+                main_rect: full,
+                prev_rect: RECT::default(),
+                next_rect: RECT::default(),
+            };
+        }
+        let w = full.right - full.left;
+        let prev_w = (w as f32 * 0.20) as i32;
+        let next_w = (w as f32 * 0.20) as i32;
+        let main_left = full.left + prev_w;
+        let main_right = full.right - next_w;
+        Layout {
+            main_rect: RECT {
+                left: main_left,
+                top: full.top,
+                right: main_right,
+                bottom: full.bottom,
+            },
+            prev_rect: RECT {
+                left: full.left,
+                top: full.top,
+                right: main_left,
+                bottom: full.bottom,
+            },
+            next_rect: RECT {
+                left: main_right,
+                top: full.top,
+                right: full.right,
+                bottom: full.bottom,
+            },
+        }
+    }
+
+    fn image_rect(&self, hwnd: HWND) -> RECT {
+        self.compute_layout(hwnd).main_rect
     }
 
     fn draw_flyout(
