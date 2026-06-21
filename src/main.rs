@@ -1,13 +1,20 @@
 #![windows_subsystem = "windows"]
 
+mod tags;
+mod settings;
+mod settings_edit;
+mod app_settings;
+
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use windows::core::*;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
@@ -20,10 +27,70 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const EXTS: &[&str] = &["jpg", "jpeg", "png"];
+const WM_USER_LOAD_NEIGHBORS: u32 = WM_USER + 1;
+const WM_USER_LOAD_THUMBS: u32 = WM_USER + 2;
+const GALLERY_ROW_H: f32 = 220.0;
+const GALLERY_GAP: f32 = 2.0;
 const GENERIC_READ: GENERIC_ACCESS_RIGHTS = GENERIC_ACCESS_RIGHTS(0x80000000);
 
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
+
+fn pt_in_rect(x: i32, y: i32, r: &RECT) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// One image placed in the justified gallery grid, in content coordinates
+/// (y grows downward from 0; scrolling subtracts an offset at draw time).
+struct GalleryCell {
+    idx: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Lay out images in justified rows (Google-Photos style). Each row is scaled
+/// so its images fill `client_w`; the final partial row keeps `target_h` and is
+/// left-aligned. `aspects[i]` is width/height of image `i`. `gap` is the
+/// horizontal space between images in a row.
+fn gallery_layout(aspects: &[f32], client_w: f32, target_h: f32, gap: f32) -> Vec<GalleryCell> {
+    let mut cells = Vec::with_capacity(aspects.len());
+    let mut y = 0.0_f32;
+    let mut i = 0usize;
+    while i < aspects.len() {
+        // Accumulate images into the current row until it overflows client_w.
+        let mut sum_w = 0.0_f32; // summed scaled widths at target_h
+        let mut end = i;
+        while end < aspects.len() {
+            sum_w += aspects[end] * target_h;
+            let gaps = (end - i) as f32 * gap;
+            end += 1;
+            if sum_w + gaps >= client_w {
+                break;
+            }
+        }
+        let count = end - i;
+        let total_gap = (count.saturating_sub(1)) as f32 * gap;
+        let full = sum_w + total_gap >= client_w;
+        // Justify full rows to client_w; leave the trailing partial row at 1.0.
+        let scale = if full && sum_w > 0.0 {
+            (client_w - total_gap) / sum_w
+        } else {
+            1.0
+        };
+        let row_h = target_h * scale;
+        let mut x = 0.0_f32;
+        for (j, &aspect) in (i..end).zip(&aspects[i..end]) {
+            let w = aspect * target_h * scale;
+            cells.push(GalleryCell { idx: j, x, y, w, h: row_h });
+            x += w + gap;
+        }
+        y += row_h + gap;
+        i = end;
+    }
+    cells
+}
 
 struct NodeData {
     path: PathBuf,
@@ -108,6 +175,13 @@ fn fixed_and_remote_drives() -> Vec<PathBuf> {
     out
 }
 
+#[derive(Clone, Copy)]
+struct Layout {
+    main_rect: RECT,
+    prev_rect: RECT,
+    next_rect: RECT,
+}
+
 struct App {
     d2d: ID2D1Factory,
     wic: IWICImagingFactory,
@@ -122,6 +196,19 @@ struct App {
     img: (f32, f32),
     tree_hwnd: Option<HWND>,
     tree_visible: bool,
+    tag_store: tags::TagStore,
+    settings: app_settings::AppSettings,
+    prev_bitmap: Option<ID2D1Bitmap>,
+    prev_img: (f32, f32),
+    next_bitmap: Option<ID2D1Bitmap>,
+    next_img: (f32, f32),
+    neighbors_dirty: bool,
+    dwrite: IDWriteFactory,
+    text_format: IDWriteTextFormat,
+    gallery: bool,
+    gallery_scroll: f32,
+    gallery_aspect: Vec<f32>,
+    gallery_thumbs: Vec<Option<ID2D1Bitmap>>,
 }
 
 impl App {
@@ -130,9 +217,31 @@ impl App {
             unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let wic: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+        let dwrite: IDWriteFactory = unsafe {
+            DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?
+        };
+        let text_format: IDWriteTextFormat = unsafe {
+            dwrite.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                13.0,
+                w!(""),
+            )?
+        };
+        unsafe {
+            text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        }
+        let tag_store = tags::TagStore::load(&tags::exe_dir());
+        let settings = app_settings::AppSettings::load(&tags::exe_dir());
         let mut a = App {
             d2d,
             wic,
+            dwrite,
+            text_format,
             target: None,
             bitmap: None,
             files: vec![],
@@ -144,6 +253,17 @@ impl App {
             img: (0.0, 0.0),
             tree_hwnd: None,
             tree_visible: false,
+            tag_store,
+            settings,
+            prev_bitmap: None,
+            prev_img: (0.0, 0.0),
+            next_bitmap: None,
+            next_img: (0.0, 0.0),
+            neighbors_dirty: true,
+            gallery: false,
+            gallery_scroll: 0.0,
+            gallery_aspect: vec![],
+            gallery_thumbs: vec![],
         };
         a.scan_dir(path);
         Ok(a)
@@ -368,6 +488,10 @@ impl App {
         if self.files.is_empty() {
             self.files.push(path.clone());
         }
+        // Folder changed -> drop gallery caches; they are index-parallel to files.
+        self.gallery_aspect.clear();
+        self.gallery_thumbs.clear();
+        self.gallery_scroll = 0.0;
     }
 
     fn load_current(&mut self) -> Result<()> {
@@ -414,6 +538,357 @@ impl App {
         Ok(())
     }
 
+    fn load_neighbor(&self, idx: usize) -> Option<(ID2D1Bitmap, (f32, f32))> {
+        let path = self.files.get(idx)?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let decoder = unsafe {
+            self.wic.CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+        }
+        .ok()?;
+        let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+        let conv: IWICFormatConverter = unsafe { self.wic.CreateFormatConverter() }.ok()?;
+        let src: IWICBitmapSource = frame.cast().ok()?;
+        unsafe {
+            conv.Initialize(
+                &src,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )
+            .ok()?;
+        }
+        let mut w = 0u32;
+        let mut h = 0u32;
+        unsafe {
+            conv.GetSize(&mut w, &mut h).ok()?;
+        }
+        let target = self.target.as_ref()?;
+        let conv_src: IWICBitmapSource = conv.cast().ok()?;
+        let bmp = unsafe { target.CreateBitmapFromWicBitmap(&conv_src, None) }.ok()?;
+        Some((bmp, (w as f32, h as f32)))
+    }
+
+    fn load_neighbors(&mut self) {
+        self.prev_bitmap = None;
+        self.next_bitmap = None;
+        if !self.settings.coverflow_enabled {
+            self.neighbors_dirty = false;
+            return;
+        }
+        if self.idx > 0 {
+            if let Some((bmp, dim)) = self.load_neighbor(self.idx - 1) {
+                self.prev_bitmap = Some(bmp);
+                self.prev_img = dim;
+            }
+        }
+        if self.idx + 1 < self.files.len() {
+            if let Some((bmp, dim)) = self.load_neighbor(self.idx + 1) {
+                self.next_bitmap = Some(bmp);
+                self.next_img = dim;
+            }
+        }
+        self.neighbors_dirty = false;
+    }
+
+    /// Read width/height ratio from image header only (no pixel decode).
+    fn image_aspect(&self, path: &std::path::Path) -> Option<f32> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let decoder = unsafe {
+            self.wic.CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+        }
+        .ok()?;
+        let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        unsafe { frame.GetSize(&mut w, &mut h) }.ok()?;
+        if h == 0 {
+            return None;
+        }
+        Some(w as f32 / h as f32)
+    }
+
+    /// Fill `gallery_aspect` (and matching `gallery_thumbs` slots) once per
+    /// folder. Aspect is clamped so a panorama can't dominate a row.
+    fn gallery_aspect_scan(&mut self) {
+        if !self.gallery_aspect.is_empty() {
+            return;
+        }
+        let aspects: Vec<f32> = self
+            .files
+            .iter()
+            .map(|p| self.image_aspect(p).unwrap_or(1.0).clamp(0.3, 3.0))
+            .collect();
+        self.gallery_thumbs = (0..aspects.len()).map(|_| None).collect();
+        self.gallery_aspect = aspects;
+    }
+
+    /// Decode a downscaled thumbnail (height ~= target_h) via a WIC scaler.
+    fn load_thumb(&self, idx: usize, target_h: u32) -> Option<ID2D1Bitmap> {
+        let path = self.files.get(idx)?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let decoder = unsafe {
+            self.wic.CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+        }
+        .ok()?;
+        let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+        let mut sw = 0u32;
+        let mut sh = 0u32;
+        unsafe { frame.GetSize(&mut sw, &mut sh) }.ok()?;
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let th = target_h.max(1);
+        let tw = (((sw as f32 / sh as f32) * th as f32).round() as u32).max(1);
+        let scaler = unsafe { self.wic.CreateBitmapScaler() }.ok()?;
+        let frame_src: IWICBitmapSource = frame.cast().ok()?;
+        unsafe {
+            scaler.Initialize(&frame_src, tw, th, WICBitmapInterpolationModeFant)
+        }
+        .ok()?;
+        let conv: IWICFormatConverter = unsafe { self.wic.CreateFormatConverter() }.ok()?;
+        let scaler_src: IWICBitmapSource = scaler.cast().ok()?;
+        unsafe {
+            conv.Initialize(
+                &scaler_src,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )
+        }
+        .ok()?;
+        let target = self.target.as_ref()?;
+        let conv_src: IWICBitmapSource = conv.cast().ok()?;
+        let bmp = unsafe { target.CreateBitmapFromWicBitmap(&conv_src, None) }.ok()?;
+        Some(bmp)
+    }
+
+    /// Decode thumbnails for currently-visible cells that aren't loaded yet.
+    fn load_visible_thumbs(&mut self, hwnd: HWND) {
+        if !self.gallery {
+            return;
+        }
+        let mut full = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut full);
+        }
+        let fw = (full.right - full.left) as f32;
+        let fh = (full.bottom - full.top) as f32;
+        if fw <= 0.0 || fh <= 0.0 {
+            return;
+        }
+        self.gallery_aspect_scan();
+        let cells = gallery_layout(&self.gallery_aspect, fw, GALLERY_ROW_H, GALLERY_GAP);
+        let scroll = self.gallery_scroll;
+        let th = GALLERY_ROW_H.round() as u32;
+        let to_load: Vec<usize> = cells
+            .iter()
+            .filter(|c| {
+                let top = c.y - scroll;
+                top + c.h >= 0.0
+                    && top <= fh
+                    && matches!(self.gallery_thumbs.get(c.idx), Some(None))
+            })
+            .map(|c| c.idx)
+            .collect();
+        for idx in to_load {
+            if let Some(bmp) = self.load_thumb(idx, th) {
+                if let Some(slot) = self.gallery_thumbs.get_mut(idx) {
+                    *slot = Some(bmp);
+                }
+            }
+        }
+    }
+
+    fn draw_gallery(&mut self, hwnd: HWND) -> Result<()> {
+        let mut full = RECT::default();
+        unsafe {
+            GetClientRect(hwnd, &mut full)?;
+        }
+        let fw = (full.right - full.left) as u32;
+        let fh = (full.bottom - full.top) as u32;
+        if fw == 0 || fh == 0 {
+            return Ok(());
+        }
+        self.ensure_target(hwnd, fw, fh)?;
+        self.gallery_aspect_scan();
+        let client_w = fw as f32;
+        let client_h = fh as f32;
+        let cells = gallery_layout(&self.gallery_aspect, client_w, GALLERY_ROW_H, GALLERY_GAP);
+        let content_h = cells.last().map(|c| c.y + c.h).unwrap_or(0.0);
+        let max_scroll = (content_h - client_h).max(0.0);
+        self.gallery_scroll = self.gallery_scroll.clamp(0.0, max_scroll);
+        let scroll = self.gallery_scroll;
+        let target = self.target.as_ref().unwrap().clone();
+        let mut need_thumbs = false;
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F {
+                r: 0.05,
+                g: 0.05,
+                b: 0.05,
+                a: 1.0,
+            }));
+            let placeholder = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.12,
+                    g: 0.12,
+                    b: 0.12,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            for c in &cells {
+                let top = c.y - scroll;
+                let bottom = top + c.h;
+                if bottom < 0.0 || top > client_h {
+                    continue;
+                }
+                let dest = D2D_RECT_F {
+                    left: c.x,
+                    top,
+                    right: c.x + c.w,
+                    bottom,
+                };
+                if let Some(Some(bmp)) = self.gallery_thumbs.get(c.idx) {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&dest),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else {
+                    target.FillRectangle(&dest, &placeholder);
+                    need_thumbs = true;
+                }
+            }
+            let r = target.EndDraw(None, None);
+            if r.is_err() {
+                self.target = None;
+            }
+        }
+        if need_thumbs {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_USER_LOAD_THUMBS, WPARAM(0), LPARAM(0));
+            }
+        }
+        Ok(())
+    }
+
+    /// Hit-test a click at (x, y) against the gallery grid; returns the image
+    /// index under the cursor, if any.
+    fn gallery_hit(&self, hwnd: HWND, x: i32, y: i32) -> Option<usize> {
+        let mut full = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut full);
+        }
+        let fw = (full.right - full.left) as f32;
+        if fw <= 0.0 {
+            return None;
+        }
+        let cells = gallery_layout(&self.gallery_aspect, fw, GALLERY_ROW_H, GALLERY_GAP);
+        let scroll = self.gallery_scroll;
+        let xf = x as f32;
+        let yf = y as f32;
+        cells
+            .iter()
+            .find(|c| {
+                let top = c.y - scroll;
+                xf >= c.x && xf < c.x + c.w && yf >= top && yf < top + c.h
+            })
+            .map(|c| c.idx)
+    }
+
+    fn draw_side_preview(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        bmp: &ID2D1Bitmap,
+        img_dim: (f32, f32),
+        rect: RECT,
+        is_left: bool,
+    ) {
+        let rw = (rect.right - rect.left) as f32;
+        let rh = (rect.bottom - rect.top) as f32;
+        if rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
+        let (iw, ih) = img_dim;
+        if iw <= 0.0 || ih <= 0.0 {
+            return;
+        }
+        let scale = (rw / iw).min(rh / ih).min(1.0) * 0.85;
+        let dw = iw * scale;
+        let dh = ih * scale;
+        let cx = rect.left as f32 + rw * 0.5;
+        let cy = rect.top as f32 + rh * 0.5;
+        let dest = D2D_RECT_F {
+            left: cx - dw * 0.5,
+            top: cy - dh * 0.5,
+            right: cx + dw * 0.5,
+            bottom: cy + dh * 0.5,
+        };
+        let angle_rad = (if is_left { 6.0f32 } else { -6.0f32 }).to_radians();
+        let t = angle_rad.tan();
+        let skew = Matrix3x2 {
+            M11: 1.0,
+            M12: t,
+            M21: 0.0,
+            M22: 1.0,
+            M31: 0.0,
+            M32: -cx * t,
+        };
+        let identity = Matrix3x2 {
+            M11: 1.0,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.0,
+            M31: 0.0,
+            M32: 0.0,
+        };
+        unsafe {
+            target.SetTransform(&skew);
+            target.DrawBitmap(
+                bmp,
+                Some(&dest),
+                0.65,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+            target.SetTransform(&identity);
+        }
+    }
+
     fn ensure_target(&mut self, hwnd: HWND, w: u32, h: u32) -> Result<()> {
         if self.target.is_some() {
             return Ok(());
@@ -442,15 +917,202 @@ impl App {
         Ok(())
     }
 
-    fn image_rect(&self, hwnd: HWND) -> RECT {
-        let mut rc = RECT::default();
+    fn compute_layout(&self, hwnd: HWND) -> Layout {
+        let mut full = RECT::default();
         unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
+            let _ = GetClientRect(hwnd, &mut full);
         }
-        rc
+        if !self.settings.coverflow_enabled {
+            return Layout {
+                main_rect: full,
+                prev_rect: RECT::default(),
+                next_rect: RECT::default(),
+            };
+        }
+        let w = full.right - full.left;
+        let prev_w = (w as f32 * 0.20) as i32;
+        let next_w = (w as f32 * 0.20) as i32;
+        let main_left = full.left + prev_w;
+        let main_right = full.right - next_w;
+        Layout {
+            main_rect: RECT {
+                left: main_left,
+                top: full.top,
+                right: main_right,
+                bottom: full.bottom,
+            },
+            prev_rect: RECT {
+                left: full.left,
+                top: full.top,
+                right: main_left,
+                bottom: full.bottom,
+            },
+            next_rect: RECT {
+                left: main_right,
+                top: full.top,
+                right: full.right,
+                bottom: full.bottom,
+            },
+        }
+    }
+
+    fn image_rect(&self, hwnd: HWND) -> RECT {
+        self.compute_layout(hwnd).main_rect
+    }
+
+    fn draw_tag_dots(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        rect: RECT,
+        image_path: &std::path::Path,
+    ) -> Result<()> {
+        let tags = self.tag_store.tags_for(image_path);
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let radius = 5.0_f32;
+        let gap = 4.0_f32;
+        let margin = 6.0_f32;
+        let cx = rect.right as f32 - margin - radius;
+        let mut cy = rect.top as f32 + margin + radius;
+        unsafe {
+            for tag in tags {
+                let r = ((tag.color >> 16) & 0xFF) as f32 / 255.0;
+                let g = ((tag.color >> 8) & 0xFF) as f32 / 255.0;
+                let b = (tag.color & 0xFF) as f32 / 255.0;
+                let brush = target.CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r, g, b, a: 1.0 },
+                    None,
+                )?;
+                let ellipse = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                target.FillEllipse(&ellipse, &brush);
+                cy += radius * 2.0 + gap;
+                if cy + radius > rect.bottom as f32 - margin {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_flyout(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        img_rc: RECT,
+    ) -> Result<()> {
+        let path = match self.files.get(self.idx) {
+            Some(p) => p.clone(),
+            None => return Ok(()),
+        };
+        let pills = self.tag_store.tags_for(&path);
+        if pills.is_empty() {
+            return Ok(());
+        }
+
+        let pad_x = 8.0_f32;
+        let pad_y = 4.0_f32;
+        let pill_h = 24.0_f32;
+        let gap = 6.0_f32;
+        let outer_pad = 8.0_f32;
+
+        let mut widths: Vec<f32> = Vec::with_capacity(pills.len());
+        for tag in &pills {
+            let w_chars: Vec<u16> = tag.name.encode_utf16().collect();
+            let layout = unsafe {
+                self.dwrite.CreateTextLayout(
+                    &w_chars,
+                    &self.text_format,
+                    1000.0,
+                    pill_h,
+                )?
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut metrics)? };
+            widths.push(metrics.width.ceil() + pad_x * 2.0);
+        }
+        let total_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0).max(0.0);
+        let bg_w = total_w + outer_pad * 2.0;
+        let bg_h = pill_h + outer_pad * 2.0;
+
+        let cx = (img_rc.left + img_rc.right) as f32 * 0.5;
+        let bg_left = (cx - bg_w * 0.5).max(img_rc.left as f32 + 4.0);
+        let bg_top = img_rc.top as f32 + 10.0;
+        let bg_right = (bg_left + bg_w).min(img_rc.right as f32 - 4.0);
+        let bg_bottom = bg_top + bg_h;
+
+        unsafe {
+            let bg_brush = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 0.078, g: 0.078, b: 0.078, a: 0.85 },
+                None,
+            )?;
+            let bg_rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bg_left,
+                    top: bg_top,
+                    right: bg_right,
+                    bottom: bg_bottom,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            target.FillRoundedRectangle(&bg_rect, &bg_brush);
+
+            let text_brush = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                None,
+            )?;
+
+            let mut x = bg_left + outer_pad;
+            let pill_top = bg_top + outer_pad;
+            for (tag, &w) in pills.iter().zip(widths.iter()) {
+                let r = ((tag.color >> 16) & 0xFF) as f32 / 255.0;
+                let g = ((tag.color >> 8) & 0xFF) as f32 / 255.0;
+                let b = (tag.color & 0xFF) as f32 / 255.0;
+                let pill_brush = target.CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r, g, b, a: 1.0 },
+                    None,
+                )?;
+                let pill_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: pill_top,
+                        right: x + w,
+                        bottom: pill_top + pill_h,
+                    },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                target.FillRoundedRectangle(&pill_rect, &pill_brush);
+
+                let w_chars: Vec<u16> = tag.name.encode_utf16().collect();
+                let layout_rect = D2D_RECT_F {
+                    left: x + pad_x,
+                    top: pill_top + pad_y,
+                    right: x + w - pad_x,
+                    bottom: pill_top + pill_h - pad_y,
+                };
+                target.DrawText(
+                    &w_chars,
+                    &self.text_format,
+                    &layout_rect,
+                    &text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                x += w + gap;
+            }
+        }
+        Ok(())
     }
 
     fn render(&mut self, hwnd: HWND) -> Result<()> {
+        if self.gallery {
+            return self.draw_gallery(hwnd);
+        }
         let mut full = RECT::default();
         unsafe {
             GetClientRect(hwnd, &mut full)?;
@@ -479,13 +1141,37 @@ impl App {
                 b: 0.0,
                 a: 1.0,
             }));
+            let clip_rc = if self.settings.coverflow_enabled {
+                full
+            } else {
+                img_rc
+            };
             let clip = D2D_RECT_F {
-                left: img_rc.left as f32,
-                top: img_rc.top as f32,
-                right: img_rc.right as f32,
-                bottom: img_rc.bottom as f32,
+                left: clip_rc.left as f32,
+                top: clip_rc.top as f32,
+                right: clip_rc.right as f32,
+                bottom: clip_rc.bottom as f32,
             };
             target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            let layout = self.compute_layout(hwnd);
+            if self.settings.coverflow_enabled {
+                if let Some(prev) = &self.prev_bitmap {
+                    self.draw_side_preview(target, prev, self.prev_img, layout.prev_rect, true);
+                    if self.idx > 0 {
+                        if let Some(p) = self.files.get(self.idx - 1) {
+                            let p = p.clone();
+                            let _ = self.draw_tag_dots(target, layout.prev_rect, &p);
+                        }
+                    }
+                }
+                if let Some(next) = &self.next_bitmap {
+                    self.draw_side_preview(target, next, self.next_img, layout.next_rect, false);
+                    if let Some(p) = self.files.get(self.idx + 1) {
+                        let p = p.clone();
+                        let _ = self.draw_tag_dots(target, layout.next_rect, &p);
+                    }
+                }
+            }
             if let Some(bmp) = &self.bitmap {
                 let (iw, ih) = self.img;
                 let (cw_f, ch_f) = (cw as f32, ch as f32);
@@ -511,12 +1197,21 @@ impl App {
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
+                let _ = self.draw_flyout(target, img_rc);
             }
             target.PopAxisAlignedClip();
             let r = target.EndDraw(None, None);
             if r.is_err() {
                 self.target = None;
                 self.bitmap = None;
+                self.prev_bitmap = None;
+                self.next_bitmap = None;
+                self.neighbors_dirty = true;
+            }
+        }
+        if self.neighbors_dirty && self.bitmap.is_some() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_USER_LOAD_NEIGHBORS, WPARAM(0), LPARAM(0));
             }
         }
         Ok(())
@@ -686,12 +1381,16 @@ impl App {
         let i = (self.idx as i32 + dir).rem_euclid(n);
         self.idx = i as usize;
         self.bitmap = None;
+        self.prev_bitmap = None;
+        self.next_bitmap = None;
+        self.neighbors_dirty = true;
     }
 
     fn reset_fit(&mut self) {
         self.fit = true;
         self.pan = (0.0, 0.0);
     }
+
 }
 
 thread_local! {
@@ -715,6 +1414,12 @@ extern "system" fn tree_subclass(
             let key = wp.0 as u16;
             let parent = GetParent(hwnd).unwrap_or(HWND(std::ptr::null_mut()));
             if key == VK_LEFT.0 || key == VK_RIGHT.0 || key == VK_ESCAPE.0 || key == VK_B.0 {
+                SendMessageW(parent, WM_KEYDOWN, wp, lp);
+                return LRESULT(0);
+            }
+            if (b'A' as u16..=b'Z' as u16).contains(&key)
+                && key != VK_Q.0 && key != VK_B.0 && key != VK_C.0
+            {
                 SendMessageW(parent, WM_KEYDOWN, wp, lp);
                 return LRESULT(0);
             }
@@ -781,13 +1486,47 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            m if m == WM_USER_LOAD_NEIGHBORS => {
+                APP.with(|a| {
+                    if let Some(app) = a.borrow_mut().as_mut() {
+                        app.load_neighbors();
+                    }
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            m if m == WM_USER_LOAD_THUMBS => {
+                APP.with(|a| {
+                    if let Some(app) = a.borrow_mut().as_mut() {
+                        app.load_visible_thumbs(hwnd);
+                    }
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
             WM_KEYDOWN => {
                 let key = wp.0 as u16;
                 let mut redraw = false;
                 let mut close = false;
+                let mut open_settings = false;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
-                        if key == VK_ESCAPE.0 {
+                        if app.gallery {
+                            // Gallery mode owns the keyboard: G/Esc close it,
+                            // arrows/page keys scroll. (Clamp happens on draw.)
+                            if key == VK_G.0 || key == VK_ESCAPE.0 {
+                                app.gallery = false;
+                            } else if key == VK_UP.0 {
+                                app.gallery_scroll -= 80.0;
+                            } else if key == VK_DOWN.0 {
+                                app.gallery_scroll += 80.0;
+                            } else if key == VK_PRIOR.0 {
+                                app.gallery_scroll -= 600.0;
+                            } else if key == VK_NEXT.0 {
+                                app.gallery_scroll += 600.0;
+                            }
+                            redraw = true;
+                        } else if key == VK_ESCAPE.0 {
                             close = true;
                         } else if key == VK_LEFT.0 {
                             app.step(-1);
@@ -795,15 +1534,66 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         } else if key == VK_RIGHT.0 {
                             app.step(1);
                             redraw = true;
-                        } else if key == VK_F.0 {
+                        } else if key == VK_Q.0 {
                             app.reset_fit();
                             redraw = true;
                         } else if key == VK_B.0 {
                             app.toggle_tree(hwnd);
                             redraw = true;
+                        } else if key == VK_S.0 {
+                            open_settings = true;
+                        } else if key == VK_C.0 {
+                            app.settings.coverflow_enabled = !app.settings.coverflow_enabled;
+                            let _ = app.settings.save(&tags::exe_dir());
+                            redraw = true;
+                        } else if key == VK_G.0 {
+                            app.gallery = true;
+                            app.gallery_scroll = 0.0;
+                            app.gallery_aspect_scan();
+                            redraw = true;
+                        } else if (b'A' as u16..=b'Z' as u16).contains(&key) {
+                            if key != VK_Q.0
+                                && key != VK_B.0
+                                && key != VK_S.0
+                                && key != VK_C.0
+                                && key != VK_G.0
+                            {
+                                let ch = (key as u8) as char;
+                                let tag_name = app
+                                    .tag_store
+                                    .def_by_shortcut(ch)
+                                    .map(|d| d.name.clone());
+                                if let Some(name) = tag_name {
+                                    if let Some(p) = app.files.get(app.idx).cloned() {
+                                        app.tag_store.toggle(&p, &name);
+                                        let _ = app
+                                            .tag_store
+                                            .save_assignments(&tags::exe_dir());
+                                        redraw = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 });
+                if open_settings {
+                    // Run modal outside the APP borrow so nested message-pump
+                    // re-entries (WM_PAINT/WM_SIZE) can re-borrow APP without panic.
+                    let current = APP.with(|a| {
+                        a.borrow().as_ref().map(|app| app.tag_store.defs.clone())
+                    });
+                    if let Some(current) = current {
+                        if let Some(new_defs) = settings::show(hwnd, &current) {
+                            APP.with(|a| {
+                                if let Some(app) = a.borrow_mut().as_mut() {
+                                    app.tag_store.defs = new_defs;
+                                    let _ = app.tag_store.save_defs(&tags::exe_dir());
+                                }
+                            });
+                        }
+                        redraw = true;
+                    }
+                }
                 if close {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -816,6 +1606,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let delta = ((wp.0 >> 16) as i16) as f32 / 120.0;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
+                        if app.gallery {
+                            // Wheel forward (positive) scrolls toward the top.
+                            app.gallery_scroll -= delta * 100.0;
+                            return;
+                        }
                         let cur = if app.fit {
                             let rc = app.image_rect(hwnd);
                             let cw = (rc.right - rc.left) as f32;
@@ -835,12 +1630,72 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_LBUTTONDOWN => {
                 let x = (lp.0 & 0xFFFF) as i16 as i32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut handled = false;
+                let mut redraw = false;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
-                        app.drag = Some((x, y, app.pan.0, app.pan.1));
+                        if app.gallery {
+                            // Click a thumbnail -> open it and leave the gallery.
+                            if let Some(idx) = app.gallery_hit(hwnd, x, y) {
+                                app.idx = idx;
+                                app.gallery = false;
+                                app.bitmap = None;
+                                app.neighbors_dirty = true;
+                                app.fit = true;
+                                app.pan = (0.0, 0.0);
+                                redraw = true;
+                            }
+                            handled = true; // never start a pan-drag in gallery
+                            return;
+                        }
+                        if app.settings.coverflow_enabled {
+                            let layout = app.compute_layout(hwnd);
+                            if pt_in_rect(x, y, &layout.prev_rect) && app.idx > 0 {
+                                app.step(-1);
+                                handled = true;
+                                redraw = true;
+                            } else if pt_in_rect(x, y, &layout.next_rect)
+                                && app.idx + 1 < app.files.len()
+                            {
+                                app.step(1);
+                                handled = true;
+                                redraw = true;
+                            }
+                        }
+                        if !handled {
+                            app.drag = Some((x, y, app.pan.0, app.pan.1));
+                        }
                     }
                 });
-                SetCapture(hwnd);
+                if !handled {
+                    SetCapture(hwnd);
+                }
+                if redraw {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                let x = (lp.0 & 0xFFFF) as i16 as i32;
+                let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut redraw = false;
+                APP.with(|a| {
+                    if let Some(app) = a.borrow_mut().as_mut() {
+                        if app.settings.coverflow_enabled {
+                            let layout = app.compute_layout(hwnd);
+                            if pt_in_rect(x, y, &layout.prev_rect)
+                                || pt_in_rect(x, y, &layout.next_rect)
+                            {
+                                app.settings.coverflow_enabled = false;
+                                let _ = app.settings.save(&tags::exe_dir());
+                                redraw = true;
+                            }
+                        }
+                    }
+                });
+                if redraw {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -986,9 +1841,10 @@ fn main() -> Result<()> {
         let hinst: HMODULE = GetModuleHandleW(None)?;
         let class_name = w!("qvWindow");
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
+            hIcon: LoadIconW(hinst, PCWSTR(1 as *const u16))?,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH(std::ptr::null_mut()),
             lpszClassName: class_name,
@@ -1028,4 +1884,48 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod gallery_tests {
+    use super::{gallery_layout, GalleryCell};
+
+    fn cell(c: &GalleryCell) -> (usize, f32, f32, f32, f32) {
+        (c.idx, c.x, c.y, c.w, c.h)
+    }
+
+    #[test]
+    fn single_partial_row_keeps_target_height() {
+        // One image, row not full -> left-aligned at target height, no justify.
+        let cells = gallery_layout(&[1.5], 1000.0, 200.0, 0.0);
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cell(&cells[0]), (0, 0.0, 0.0, 300.0, 200.0));
+    }
+
+    #[test]
+    fn full_row_is_justified_to_client_width() {
+        // Two images at aspect 2.0 -> 200px each at target 100. Sum 400 >= 300
+        // closes the row; scale 0.75 -> height 75, width 150 each.
+        let cells = gallery_layout(&[2.0, 2.0], 300.0, 100.0, 0.0);
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cell(&cells[0]), (0, 0.0, 0.0, 150.0, 75.0));
+        assert_eq!(cell(&cells[1]), (1, 150.0, 0.0, 150.0, 75.0));
+    }
+
+    #[test]
+    fn overflow_wraps_to_next_row() {
+        // Third image starts a new (partial) row below the justified first row.
+        let cells = gallery_layout(&[2.0, 2.0, 2.0], 300.0, 100.0, 0.0);
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cell(&cells[0]), (0, 0.0, 0.0, 150.0, 75.0));
+        assert_eq!(cell(&cells[1]), (1, 150.0, 0.0, 150.0, 75.0));
+        // Row 1 height 75 -> row 2 starts at y=75, full target height.
+        assert_eq!(cell(&cells[2]), (2, 0.0, 75.0, 200.0, 100.0));
+    }
+
+    #[test]
+    fn empty_input_yields_no_cells() {
+        let cells = gallery_layout(&[], 1000.0, 200.0, 4.0);
+        assert!(cells.is_empty());
+    }
 }
