@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "name": "QuickestViewer",
+  "color": "",
+  "canvas": {
+    "nodes": [
+      {
+        "panelId": "02bf9709-cfac-4d26-b9ac-9f9ccf4c6942",
+        "panelType": "terminal",
+        "title": "✳ Claude Code",
+        "origin": {
+          "x": -266,
+          "y": -164
+        },
+        "size": {
+          "width": 1575,
+          "height": 863
+        }
+      }
+    ],
+    "regions": [],
+    "zoomLevel": 1,
+    "viewportOffset": {
+      "x": 540,
+      "y": 173.5
+    }
+  },
+  "dockState": {
+    "zones": {
+      "left": {
+        "position": "left",
+        "visible": false,
+        "size": 260,
+        "layout": null
+      },
+      "right": {
+        "position": "right",
+        "visible": false,
+        "size": 260,
+        "layout": null
+      },
+      "bottom": {
+        "position": "bottom",
+        "visible": false,
+        "size": 240,
+        "layout": null
+      },
+      "center": {
+        "position": "center",
+        "visible": true,
+        "size": 0,
+        "layout": {
+          "type": "tabs",
+          "id": "7592579f-2088-48bb-8124-14629fc913ed",
+          "panelIds": [
+            "7b912d85-7d0f-4e38-ba6a-d14fb118af10"
+          ],
+          "activeIndex": 0
+        }
+      }
+    },
+    "locations": {
+      "7b912d85-7d0f-4e38-ba6a-d14fb118af10": {
+        "type": "dock",
+        "zone": "center",
+        "stackId": "7592579f-2088-48bb-8124-14629fc913ed"
+      }
+    }
+  },
+  "dockPanels": {
+    "7b912d85-7d0f-4e38-ba6a-d14fb118af10": {
+      "type": "canvas",
+      "title": "Canvas"
+    }
+  }
+}

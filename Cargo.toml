@@ -1,6 +1,6 @@
 [package]
 name = "qv"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 
 [[bin]]
@@ -38,3 +38,6 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
 ]
+
+[build-dependencies]
+winres = "0.1"
