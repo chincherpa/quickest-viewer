@@ -29,9 +29,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const EXTS: &[&str] = &["jpg", "jpeg", "png"];
 const WM_USER_LOAD_NEIGHBORS: u32 = WM_USER + 1;
 const WM_USER_LOAD_THUMBS: u32 = WM_USER + 2;
+const WM_USER_SCAN_ASPECTS: u32 = WM_USER + 3;
 const GALLERY_ROW_H: f32 = 220.0;
 const GALLERY_GAP: f32 = 2.0;
+const GALLERY_ASPECT_CHUNK: usize = 40;
 const GENERIC_READ: GENERIC_ACCESS_RIGHTS = GENERIC_ACCESS_RIGHTS(0x80000000);
+
+/// Keyboard shortcuts consumed by the main window for global actions; a tag
+/// can never be bound to one of these (validated in `settings_edit.rs`), and
+/// the tree subclass always forwards them to the parent window.
+pub const RESERVED_SHORTCUTS: &[char] = &['Q', 'B', 'S', 'C', 'G', 'F'];
 
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
@@ -182,6 +189,14 @@ struct Layout {
     next_rect: RECT,
 }
 
+/// Decode state of one gallery thumbnail slot. `Failed` is sticky so a
+/// permanently undecodable file doesn't get re-queued every frame.
+enum ThumbState {
+    NotLoaded,
+    Failed,
+    Loaded(ID2D1Bitmap),
+}
+
 struct App {
     d2d: ID2D1Factory,
     wic: IWICImagingFactory,
@@ -208,7 +223,12 @@ struct App {
     gallery: bool,
     gallery_scroll: f32,
     gallery_aspect: Vec<f32>,
-    gallery_thumbs: Vec<Option<ID2D1Bitmap>>,
+    gallery_thumbs: Vec<ThumbState>,
+    gallery_scan_idx: usize,
+    /// Set right after a gallery click opens an image, so the trailing
+    /// WM_LBUTTONDBLCLK of that same double-click is swallowed instead of
+    /// being interpreted as a coverflow-side-panel hit.
+    gallery_just_closed: bool,
 }
 
 impl App {
@@ -264,6 +284,8 @@ impl App {
             gallery_scroll: 0.0,
             gallery_aspect: vec![],
             gallery_thumbs: vec![],
+            gallery_scan_idx: 0,
+            gallery_just_closed: false,
         };
         a.scan_dir(path);
         Ok(a)
@@ -491,6 +513,7 @@ impl App {
         // Folder changed -> drop gallery caches; they are index-parallel to files.
         self.gallery_aspect.clear();
         self.gallery_thumbs.clear();
+        self.gallery_scan_idx = 0;
         self.gallery_scroll = 0.0;
     }
 
@@ -586,6 +609,11 @@ impl App {
             self.neighbors_dirty = false;
             return;
         }
+        if self.target.is_none() {
+            // Render target isn't ready yet (e.g. a resize raced this load);
+            // stay dirty so a later reload attempt can actually succeed.
+            return;
+        }
         if self.idx > 0 {
             if let Some((bmp, dim)) = self.load_neighbor(self.idx - 1) {
                 self.prev_bitmap = Some(bmp);
@@ -627,19 +655,41 @@ impl App {
         Some(w as f32 / h as f32)
     }
 
-    /// Fill `gallery_aspect` (and matching `gallery_thumbs` slots) once per
-    /// folder. Aspect is clamped so a panorama can't dominate a row.
+    /// Seed `gallery_aspect` (and matching `gallery_thumbs` slots) with a
+    /// placeholder aspect once per folder. Real aspects are filled in
+    /// incrementally by `scan_aspects_chunk`, off the critical first-paint
+    /// path, so opening the gallery never blocks on decoding every header
+    /// synchronously.
     fn gallery_aspect_scan(&mut self) {
         if !self.gallery_aspect.is_empty() {
             return;
         }
-        let aspects: Vec<f32> = self
-            .files
-            .iter()
-            .map(|p| self.image_aspect(p).unwrap_or(1.0).clamp(0.3, 3.0))
-            .collect();
-        self.gallery_thumbs = (0..aspects.len()).map(|_| None).collect();
-        self.gallery_aspect = aspects;
+        self.gallery_aspect = vec![1.0; self.files.len()];
+        self.gallery_thumbs = (0..self.files.len()).map(|_| ThumbState::NotLoaded).collect();
+        self.gallery_scan_idx = 0;
+    }
+
+    /// Decode headers for up to `GALLERY_ASPECT_CHUNK` files starting at
+    /// `gallery_scan_idx`, refining the placeholder aspects, then reposts
+    /// itself until the whole folder has been scanned. Bounded per message
+    /// so the UI thread keeps servicing input/paint between chunks instead
+    /// of blocking for the whole folder (see finding: gallery freeze on G).
+    fn scan_aspects_chunk(&mut self, hwnd: HWND) {
+        if self.gallery_scan_idx >= self.files.len() {
+            return;
+        }
+        let end = (self.gallery_scan_idx + GALLERY_ASPECT_CHUNK).min(self.files.len());
+        for i in self.gallery_scan_idx..end {
+            if let Some(a) = self.image_aspect(&self.files[i]) {
+                self.gallery_aspect[i] = a.clamp(0.3, 3.0);
+            }
+        }
+        self.gallery_scan_idx = end;
+        if self.gallery_scan_idx < self.files.len() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_USER_SCAN_ASPECTS, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     /// Decode a downscaled thumbnail (height ~= target_h) via a WIC scaler.
@@ -717,15 +767,17 @@ impl App {
                 let top = c.y - scroll;
                 top + c.h >= 0.0
                     && top <= fh
-                    && matches!(self.gallery_thumbs.get(c.idx), Some(None))
+                    && matches!(self.gallery_thumbs.get(c.idx), Some(ThumbState::NotLoaded))
             })
             .map(|c| c.idx)
             .collect();
         for idx in to_load {
-            if let Some(bmp) = self.load_thumb(idx, th) {
-                if let Some(slot) = self.gallery_thumbs.get_mut(idx) {
-                    *slot = Some(bmp);
-                }
+            let state = match self.load_thumb(idx, th) {
+                Some(bmp) => ThumbState::Loaded(bmp),
+                None => ThumbState::Failed,
+            };
+            if let Some(slot) = self.gallery_thumbs.get_mut(idx) {
+                *slot = state;
             }
         }
     }
@@ -780,22 +832,38 @@ impl App {
                     right: c.x + c.w,
                     bottom,
                 };
-                if let Some(Some(bmp)) = self.gallery_thumbs.get(c.idx) {
-                    target.DrawBitmap(
-                        bmp,
-                        Some(&dest),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                } else {
-                    target.FillRectangle(&dest, &placeholder);
-                    need_thumbs = true;
+                match self.gallery_thumbs.get(c.idx) {
+                    Some(ThumbState::Loaded(bmp)) => {
+                        target.DrawBitmap(
+                            bmp,
+                            Some(&dest),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    Some(ThumbState::Failed) => {
+                        target.FillRectangle(&dest, &placeholder);
+                    }
+                    _ => {
+                        target.FillRectangle(&dest, &placeholder);
+                        need_thumbs = true;
+                    }
                 }
             }
             let r = target.EndDraw(None, None);
             if r.is_err() {
+                // The old target's bitmaps (thumbs and coverflow neighbors)
+                // are bound to it and become invalid once it's gone; drop
+                // them all so the next paint doesn't draw wrong-domain
+                // bitmaps and fail forever, and force that repaint now.
                 self.target = None;
+                for slot in &mut self.gallery_thumbs {
+                    *slot = ThumbState::NotLoaded;
+                }
+                self.prev_bitmap = None;
+                self.next_bitmap = None;
+                let _ = InvalidateRect(hwnd, None, false);
             }
         }
         if need_thumbs {
@@ -1207,6 +1275,12 @@ impl App {
                 self.prev_bitmap = None;
                 self.next_bitmap = None;
                 self.neighbors_dirty = true;
+                for slot in &mut self.gallery_thumbs {
+                    *slot = ThumbState::NotLoaded;
+                }
+                // bitmap is now None, so the neighbors-dirty repost guard
+                // below won't fire; force a repaint directly instead.
+                let _ = InvalidateRect(hwnd, None, false);
             }
         }
         if self.neighbors_dirty && self.bitmap.is_some() {
@@ -1217,9 +1291,20 @@ impl App {
         Ok(())
     }
 
+    /// Invalidate everything that's specific to the previously-current image:
+    /// the main bitmap and both coverflow side previews. Every path that
+    /// changes `self.idx` (or the file list) must go through this so no
+    /// stale bitmap from the old image/folder survives on screen.
+    fn on_image_changed(&mut self) {
+        self.bitmap = None;
+        self.prev_bitmap = None;
+        self.next_bitmap = None;
+        self.neighbors_dirty = true;
+    }
+
     fn load_path(&mut self, path: &PathBuf) {
         self.scan_dir(path);
-        self.bitmap = None;
+        self.on_image_changed();
     }
 
     fn expand_to_path(&mut self, target: &PathBuf) {
@@ -1380,10 +1465,7 @@ impl App {
         let n = self.files.len() as i32;
         let i = (self.idx as i32 + dir).rem_euclid(n);
         self.idx = i as usize;
-        self.bitmap = None;
-        self.prev_bitmap = None;
-        self.next_bitmap = None;
-        self.neighbors_dirty = true;
+        self.on_image_changed();
     }
 
     fn reset_fit(&mut self) {
@@ -1413,12 +1495,13 @@ extern "system" fn tree_subclass(
         if msg == WM_KEYDOWN {
             let key = wp.0 as u16;
             let parent = GetParent(hwnd).unwrap_or(HWND(std::ptr::null_mut()));
-            if key == VK_LEFT.0 || key == VK_RIGHT.0 || key == VK_ESCAPE.0 || key == VK_B.0 {
-                SendMessageW(parent, WM_KEYDOWN, wp, lp);
-                return LRESULT(0);
-            }
-            if (b'A' as u16..=b'Z' as u16).contains(&key)
-                && key != VK_Q.0 && key != VK_B.0 && key != VK_C.0
+            // Every letter key (reserved global action or tag shortcut) and
+            // the navigation keys are the parent's to interpret; only
+            // Enter/Space (tree expand/collapse) stay local.
+            if key == VK_LEFT.0
+                || key == VK_RIGHT.0
+                || key == VK_ESCAPE.0
+                || (b'A' as u16..=b'Z' as u16).contains(&key)
             {
                 SendMessageW(parent, WM_KEYDOWN, wp, lp);
                 return LRESULT(0);
@@ -1478,8 +1561,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 SWP_NOZORDER,
                             );
                         }
+                        // The render target is being torn down: every D2D
+                        // bitmap bound to it (main image, coverflow
+                        // neighbors, gallery thumbs) is about to become
+                        // wrong-domain and unusable. Drop them all so the
+                        // next paint decodes fresh ones instead of failing.
                         app.target = None;
                         app.bitmap = None;
+                        app.prev_bitmap = None;
+                        app.next_bitmap = None;
+                        app.neighbors_dirty = true;
+                        for slot in &mut app.gallery_thumbs {
+                            *slot = ThumbState::NotLoaded;
+                        }
                     }
                 });
                 let _ = InvalidateRect(hwnd, None, false);
@@ -1499,6 +1593,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
                         app.load_visible_thumbs(hwnd);
+                    }
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            m if m == WM_USER_SCAN_ASPECTS => {
+                APP.with(|a| {
+                    if let Some(app) = a.borrow_mut().as_mut() {
+                        app.scan_aspects_chunk(hwnd);
                     }
                 });
                 let _ = InvalidateRect(hwnd, None, false);
@@ -1534,7 +1637,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         } else if key == VK_RIGHT.0 {
                             app.step(1);
                             redraw = true;
-                        } else if key == VK_Q.0 {
+                        } else if key == VK_Q.0 || key == VK_F.0 {
+                            // F was the fit key pre-rebind; kept as an alias
+                            // of Q so old muscle memory still works.
                             app.reset_fit();
                             redraw = true;
                         } else if key == VK_B.0 {
@@ -1544,21 +1649,31 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             open_settings = true;
                         } else if key == VK_C.0 {
                             app.settings.coverflow_enabled = !app.settings.coverflow_enabled;
+                            if app.settings.coverflow_enabled {
+                                // Side panels were cleared while disabled;
+                                // reload them now instead of staying blank
+                                // until the next navigation.
+                                app.neighbors_dirty = true;
+                            }
                             let _ = app.settings.save(&tags::exe_dir());
                             redraw = true;
                         } else if key == VK_G.0 {
                             app.gallery = true;
                             app.gallery_scroll = 0.0;
+                            let was_scanned = !app.gallery_aspect.is_empty();
                             app.gallery_aspect_scan();
+                            if !was_scanned {
+                                let _ = PostMessageW(
+                                    hwnd,
+                                    WM_USER_SCAN_ASPECTS,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
                             redraw = true;
                         } else if (b'A' as u16..=b'Z' as u16).contains(&key) {
-                            if key != VK_Q.0
-                                && key != VK_B.0
-                                && key != VK_S.0
-                                && key != VK_C.0
-                                && key != VK_G.0
-                            {
-                                let ch = (key as u8) as char;
+                            let ch = (key as u8) as char;
+                            if !RESERVED_SHORTCUTS.contains(&ch) {
                                 let tag_name = app
                                     .tag_store
                                     .def_by_shortcut(ch)
@@ -1634,13 +1749,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let mut redraw = false;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
+                        // Any fresh click starts a new gesture; only the
+                        // branch below re-arms this for the click that's
+                        // actually closing the gallery.
+                        app.gallery_just_closed = false;
                         if app.gallery {
                             // Click a thumbnail -> open it and leave the gallery.
                             if let Some(idx) = app.gallery_hit(hwnd, x, y) {
                                 app.idx = idx;
                                 app.gallery = false;
-                                app.bitmap = None;
-                                app.neighbors_dirty = true;
+                                app.gallery_just_closed = true;
+                                app.on_image_changed();
                                 app.fit = true;
                                 app.pan = (0.0, 0.0);
                                 redraw = true;
@@ -1679,8 +1798,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let x = (lp.0 & 0xFFFF) as i16 as i32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
                 let mut redraw = false;
+                let mut start_drag = false;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
+                        if app.gallery_just_closed {
+                            // The first click of this double-click already
+                            // opened an image and left gallery mode; the
+                            // trailing DBLCLK isn't a real viewer gesture.
+                            app.gallery_just_closed = false;
+                            return;
+                        }
+                        if app.gallery {
+                            return;
+                        }
                         if app.settings.coverflow_enabled {
                             let layout = app.compute_layout(hwnd);
                             if pt_in_rect(x, y, &layout.prev_rect)
@@ -1689,10 +1819,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 app.settings.coverflow_enabled = false;
                                 let _ = app.settings.save(&tags::exe_dir());
                                 redraw = true;
+                                return;
                             }
                         }
+                        // Not a coverflow-panel hit: treat like
+                        // WM_LBUTTONDOWN so a fast click-release-click-drag
+                        // still starts panning (CS_DBLCLKS otherwise turns
+                        // the second press into a DBLCLK with no drag state).
+                        app.drag = Some((x, y, app.pan.0, app.pan.1));
+                        start_drag = true;
                     }
                 });
+                if start_drag {
+                    SetCapture(hwnd);
+                }
                 if redraw {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
