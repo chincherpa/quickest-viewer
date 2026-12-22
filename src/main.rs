@@ -4,6 +4,8 @@ mod tags;
 mod settings;
 mod settings_edit;
 mod app_settings;
+mod print;
+mod wic;
 
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
@@ -31,7 +33,16 @@ const WM_USER_LOAD_NEIGHBORS: u32 = WM_USER + 1;
 const WM_USER_LOAD_THUMBS: u32 = WM_USER + 2;
 const GALLERY_ROW_H: f32 = 220.0;
 const GALLERY_GAP: f32 = 2.0;
-const GENERIC_READ: GENERIC_ACCESS_RIGHTS = GENERIC_ACCESS_RIGHTS(0x80000000);
+/// Filmstrip at the bottom edge: total height and size of one cell.
+const STRIP_H: i32 = 84;
+const STRIP_CELL_W: f32 = 96.0;
+const STRIP_CELL_H: f32 = 72.0;
+const STRIP_GAP: f32 = 6.0;
+const STRIP_TIMER: usize = 1;
+/// Decode time per timer tick before input and painting get their turn again.
+const STRIP_BUDGET: std::time::Duration = std::time::Duration::from_millis(30);
+/// Strip thumbnails further than this from the current image are dropped.
+const STRIP_KEEP: usize = 200;
 
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
@@ -90,6 +101,39 @@ fn gallery_layout(aspects: &[f32], client_w: f32, target_h: f32, gap: f32) -> Ve
         i = end;
     }
     cells
+}
+
+/// Visible filmstrip cells as `(image index, left edge)`. The current image is
+/// always centred.
+fn strip_layout(count: usize, idx: usize, client_w: f32) -> Vec<(usize, f32)> {
+    let pitch = STRIP_CELL_W + STRIP_GAP;
+    let origin = (client_w - STRIP_CELL_W) * 0.5;
+    let side = (client_w.max(0.0) * 0.5 / pitch).ceil() as usize;
+    (idx.saturating_sub(side)..count.min(idx + side + 1))
+        .map(|i| (i, origin + (i as f32 - idx as f32) * pitch))
+        .filter(|&(_, x)| x + STRIP_CELL_W > 0.0 && x < client_w)
+        .collect()
+}
+
+/// New pan after zooming from `old` to `new` so that the image point under
+/// `at` stays put. `at` and `pan` are relative to the centre of the image area.
+fn zoom_pan(pan: (f32, f32), at: (f32, f32), old: f32, new: f32) -> (f32, f32) {
+    let k = new / old;
+    (at.0 - (at.0 - pan.0) * k, at.1 - (at.1 - pan.1) * k)
+}
+
+/// A lazily decoded thumbnail. `Failed` keeps broken files from being retried
+/// on every repaint.
+enum Thumb {
+    Pending,
+    Failed,
+    Ready(ID2D1Bitmap),
+}
+
+impl Thumb {
+    fn pending(n: usize) -> Vec<Thumb> {
+        (0..n).map(|_| Thumb::Pending).collect()
+    }
 }
 
 struct NodeData {
@@ -180,6 +224,8 @@ struct Layout {
     main_rect: RECT,
     prev_rect: RECT,
     next_rect: RECT,
+    /// Empty while the filmstrip is hidden.
+    strip_rect: RECT,
 }
 
 struct App {
@@ -208,7 +254,15 @@ struct App {
     gallery: bool,
     gallery_scroll: f32,
     gallery_aspect: Vec<f32>,
-    gallery_thumbs: Vec<Option<ID2D1Bitmap>>,
+    gallery_thumbs: Vec<Thumb>,
+    strip_thumbs: Vec<Thumb>,
+    /// The current file could not be decoded; don't retry on every paint.
+    load_failed: bool,
+    /// The window title still names the previous image.
+    title_dirty: bool,
+    /// The last click opened an image from the gallery; ignore the double-click
+    /// that may follow, it was not aimed at the viewer.
+    swallow_dblclk: bool,
 }
 
 impl App {
@@ -264,6 +318,10 @@ impl App {
             gallery_scroll: 0.0,
             gallery_aspect: vec![],
             gallery_thumbs: vec![],
+            strip_thumbs: vec![],
+            load_failed: false,
+            title_dirty: false,
+            swallow_dblclk: false,
         };
         a.scan_dir(path);
         Ok(a)
@@ -465,7 +523,10 @@ impl App {
     }
 
     fn scan_dir(&mut self, path: &PathBuf) {
-        let parent = path.parent().unwrap_or(std::path::Path::new("."));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty()) // bare "foo.jpg"
+            .unwrap_or(std::path::Path::new("."));
         let mut files: Vec<PathBuf> = std::fs::read_dir(parent)
             .map(|rd| {
                 rd.filter_map(|e| e.ok().map(|e| e.path()))
@@ -484,102 +545,48 @@ impl App {
             .iter()
             .position(|p| std::fs::canonicalize(p).map(|c| c == canon).unwrap_or(false))
             .unwrap_or(0);
-        self.files = files;
-        if self.files.is_empty() {
-            self.files.push(path.clone());
+        if files.is_empty() {
+            files.push(path.clone());
         }
-        // Folder changed -> drop gallery caches; they are index-parallel to files.
-        self.gallery_aspect.clear();
-        self.gallery_thumbs.clear();
-        self.gallery_scroll = 0.0;
+        if files != self.files {
+            // Folder changed -> drop caches; they are index-parallel to files.
+            self.gallery_aspect.clear();
+            self.gallery_thumbs.clear();
+            self.gallery_scroll = 0.0;
+            self.strip_thumbs = Thumb::pending(files.len());
+            self.files = files;
+        }
     }
 
-    fn load_current(&mut self) -> Result<()> {
-        let path = &self.files[self.idx];
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let decoder = unsafe {
-            self.wic.CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )?
-        };
-        let frame = unsafe { decoder.GetFrame(0)? };
-        let conv: IWICFormatConverter = unsafe { self.wic.CreateFormatConverter()? };
-        let src: IWICBitmapSource = frame.cast()?;
-        unsafe {
-            conv.Initialize(
-                &src,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeMedianCut,
-            )?;
-        }
-        let mut w = 0u32;
-        let mut h = 0u32;
-        unsafe {
-            conv.GetSize(&mut w, &mut h)?;
-        }
-        self.img = (w as f32, h as f32);
-        if let Some(target) = &self.target {
-            let conv_src: IWICBitmapSource = conv.cast()?;
-            let bmp = unsafe { target.CreateBitmapFromWicBitmap(&conv_src, None)? };
-            self.bitmap = Some(bmp);
-        }
-        self.fit = true;
-        self.pan = (0.0, 0.0);
-        Ok(())
+    /// Decode a file at full size into a bitmap for the current target.
+    fn load_bitmap(&self, idx: usize) -> Result<(ID2D1Bitmap, (f32, f32))> {
+        let path = self.files.get(idx).ok_or(E_INVALIDARG)?;
+        let target = self.target.as_ref().ok_or(E_FAIL)?;
+        let img = wic::Image::open(&self.wic, path)?;
+        let (w, h) = img.size()?;
+        let src = img.decode(&self.wic, None)?;
+        let bmp = unsafe { target.CreateBitmapFromWicBitmap(&src, None)? };
+        Ok((bmp, (w as f32, h as f32)))
     }
 
-    fn load_neighbor(&self, idx: usize) -> Option<(ID2D1Bitmap, (f32, f32))> {
-        let path = self.files.get(idx)?;
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let decoder = unsafe {
-            self.wic.CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )
+    fn load_current(&mut self) {
+        match self.load_bitmap(self.idx) {
+            Ok((bmp, dim)) => {
+                self.bitmap = Some(bmp);
+                self.img = dim;
+            }
+            Err(_) => {
+                self.img = (0.0, 0.0);
+                self.load_failed = true;
+            }
         }
-        .ok()?;
-        let frame = unsafe { decoder.GetFrame(0) }.ok()?;
-        let conv: IWICFormatConverter = unsafe { self.wic.CreateFormatConverter() }.ok()?;
-        let src: IWICBitmapSource = frame.cast().ok()?;
-        unsafe {
-            conv.Initialize(
-                &src,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeMedianCut,
-            )
-            .ok()?;
-        }
-        let mut w = 0u32;
-        let mut h = 0u32;
-        unsafe {
-            conv.GetSize(&mut w, &mut h).ok()?;
-        }
-        let target = self.target.as_ref()?;
-        let conv_src: IWICBitmapSource = conv.cast().ok()?;
-        let bmp = unsafe { target.CreateBitmapFromWicBitmap(&conv_src, None) }.ok()?;
-        Some((bmp, (w as f32, h as f32)))
+        self.reset_fit();
     }
 
     fn load_neighbors(&mut self) {
+        if self.target.is_none() {
+            return; // stays dirty; the next paint asks again
+        }
         self.prev_bitmap = None;
         self.next_bitmap = None;
         if !self.settings.coverflow_enabled {
@@ -587,13 +594,13 @@ impl App {
             return;
         }
         if self.idx > 0 {
-            if let Some((bmp, dim)) = self.load_neighbor(self.idx - 1) {
+            if let Ok((bmp, dim)) = self.load_bitmap(self.idx - 1) {
                 self.prev_bitmap = Some(bmp);
                 self.prev_img = dim;
             }
         }
         if self.idx + 1 < self.files.len() {
-            if let Some((bmp, dim)) = self.load_neighbor(self.idx + 1) {
+            if let Ok((bmp, dim)) = self.load_bitmap(self.idx + 1) {
                 self.next_bitmap = Some(bmp);
                 self.next_img = dim;
             }
@@ -603,27 +610,7 @@ impl App {
 
     /// Read width/height ratio from image header only (no pixel decode).
     fn image_aspect(&self, path: &std::path::Path) -> Option<f32> {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let decoder = unsafe {
-            self.wic.CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )
-        }
-        .ok()?;
-        let frame = unsafe { decoder.GetFrame(0) }.ok()?;
-        let mut w = 0u32;
-        let mut h = 0u32;
-        unsafe { frame.GetSize(&mut w, &mut h) }.ok()?;
-        if h == 0 {
-            return None;
-        }
+        let (w, h) = wic::Image::open(&self.wic, path).ok()?.size().ok()?;
         Some(w as f32 / h as f32)
     }
 
@@ -638,65 +625,135 @@ impl App {
             .iter()
             .map(|p| self.image_aspect(p).unwrap_or(1.0).clamp(0.3, 3.0))
             .collect();
-        self.gallery_thumbs = (0..aspects.len()).map(|_| None).collect();
+        self.gallery_thumbs = Thumb::pending(aspects.len());
         self.gallery_aspect = aspects;
     }
 
-    /// Decode a downscaled thumbnail (height ~= target_h) via a WIC scaler.
-    fn load_thumb(&self, idx: usize, target_h: u32) -> Option<ID2D1Bitmap> {
-        let path = self.files.get(idx)?;
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
+    /// Decode a thumbnail scaled to fit `max_w` x `max_h` via a WIC scaler.
+    fn load_thumb(&self, idx: usize, max_w: f32, max_h: f32) -> Thumb {
+        let load = || -> Result<ID2D1Bitmap> {
+            let path = self.files.get(idx).ok_or(E_INVALIDARG)?;
+            let target = self.target.as_ref().ok_or(E_FAIL)?;
+            let img = wic::Image::open(&self.wic, path)?;
+            let (w, h) = img.size()?;
+            let k = (max_w / w as f32).min(max_h / h as f32);
+            let tw = (w as f32 * k).round() as u32;
+            let th = (h as f32 * k).round() as u32;
+            let src = img.decode(&self.wic, Some((tw, th)))?;
+            unsafe { target.CreateBitmapFromWicBitmap(&src, None) }
+        };
+        load().map_or(Thumb::Failed, Thumb::Ready)
+    }
+
+    /// Decode pending filmstrip thumbnails, nearest to the current image first,
+    /// until the time budget is spent. Returns false once nothing is left.
+    fn load_strip_thumbs(&mut self, hwnd: HWND) -> bool {
+        let strip = self.compute_layout(hwnd).strip_rect;
+        if self.gallery || self.target.is_none() || strip.right <= strip.left {
+            return false;
+        }
+        let idx = self.idx;
+        for (i, t) in self.strip_thumbs.iter_mut().enumerate() {
+            if i.abs_diff(idx) > STRIP_KEEP && matches!(t, Thumb::Ready(_)) {
+                *t = Thumb::Pending;
+            }
+        }
+        let mut todo: Vec<usize> = strip_layout(self.files.len(), idx, strip.right as f32)
+            .into_iter()
+            .map(|(i, _)| i)
+            .filter(|&i| matches!(self.strip_thumbs.get(i), Some(Thumb::Pending)))
             .collect();
-        let decoder = unsafe {
-            self.wic.CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )
+        todo.sort_by_key(|i| i.abs_diff(idx));
+        let start = std::time::Instant::now();
+        for &i in &todo {
+            self.strip_thumbs[i] = self.load_thumb(i, STRIP_CELL_W, STRIP_CELL_H);
+            if start.elapsed() >= STRIP_BUDGET {
+                break;
+            }
         }
-        .ok()?;
-        let frame = unsafe { decoder.GetFrame(0) }.ok()?;
-        let mut sw = 0u32;
-        let mut sh = 0u32;
-        unsafe { frame.GetSize(&mut sw, &mut sh) }.ok()?;
-        if sw == 0 || sh == 0 {
-            return None;
+        !todo.is_empty()
+    }
+
+    /// Draw the filmstrip; returns true if visible thumbnails are still missing.
+    fn draw_strip(&self, target: &ID2D1HwndRenderTarget, strip: RECT) -> Result<bool> {
+        let mut missing = false;
+        let top = strip.top as f32 + (STRIP_H as f32 - STRIP_CELL_H) * 0.5;
+        let brush = |v: f32| unsafe {
+            target.CreateSolidColorBrush(&D2D1_COLOR_F { r: v, g: v, b: v, a: 1.0 }, None)
+        };
+        let placeholder = brush(0.12)?;
+        let border = brush(1.0)?;
+        for (i, x) in strip_layout(self.files.len(), self.idx, strip.right as f32) {
+            let current = i == self.idx;
+            let mut dest = D2D_RECT_F {
+                left: x,
+                top,
+                right: x + STRIP_CELL_W,
+                bottom: top + STRIP_CELL_H,
+            };
+            if let Some(Thumb::Ready(bmp)) = self.strip_thumbs.get(i) {
+                let size = unsafe { bmp.GetSize() };
+                dest.left += (STRIP_CELL_W - size.width) * 0.5;
+                dest.top += (STRIP_CELL_H - size.height) * 0.5;
+                dest.right = dest.left + size.width;
+                dest.bottom = dest.top + size.height;
+                unsafe {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&dest),
+                        if current { 1.0 } else { 0.55 },
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            } else {
+                missing |= matches!(self.strip_thumbs.get(i), Some(Thumb::Pending));
+                unsafe { target.FillRectangle(&dest, &placeholder) };
+            }
+            if current {
+                unsafe { target.DrawRectangle(&dest, &border, 2.0, None) };
+            }
         }
-        let th = target_h.max(1);
-        let tw = (((sw as f32 / sh as f32) * th as f32).round() as u32).max(1);
-        let scaler = unsafe { self.wic.CreateBitmapScaler() }.ok()?;
-        let frame_src: IWICBitmapSource = frame.cast().ok()?;
-        unsafe {
-            scaler.Initialize(&frame_src, tw, th, WICBitmapInterpolationModeFant)
+        Ok(missing)
+    }
+
+    /// Image index of the filmstrip cell at client position `x`.
+    fn strip_hit(&self, strip: RECT, x: i32) -> Option<usize> {
+        let x = x as f32;
+        strip_layout(self.files.len(), self.idx, strip.right as f32)
+            .into_iter()
+            .find(|&(_, left)| x >= left && x < left + STRIP_CELL_W)
+            .map(|(i, _)| i)
+    }
+
+    /// Drop the render target and every bitmap that belongs to it.
+    fn discard_target(&mut self) {
+        self.target = None;
+        self.bitmap = None;
+        self.prev_bitmap = None;
+        self.next_bitmap = None;
+        self.neighbors_dirty = true;
+        self.load_failed = false;
+        for t in self.gallery_thumbs.iter_mut().chain(&mut self.strip_thumbs) {
+            *t = Thumb::Pending;
         }
-        .ok()?;
-        let conv: IWICFormatConverter = unsafe { self.wic.CreateFormatConverter() }.ok()?;
-        let scaler_src: IWICBitmapSource = scaler.cast().ok()?;
-        unsafe {
-            conv.Initialize(
-                &scaler_src,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeMedianCut,
-            )
+    }
+
+    /// Handle a failed `EndDraw`: rebuild everything on the next paint.
+    fn draw_failed(&mut self, hwnd: HWND, e: &Error) {
+        self.discard_target();
+        if e.code() == D2DERR_RECREATE_TARGET {
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
         }
-        .ok()?;
-        let target = self.target.as_ref()?;
-        let conv_src: IWICBitmapSource = conv.cast().ok()?;
-        let bmp = unsafe { target.CreateBitmapFromWicBitmap(&conv_src, None) }.ok()?;
-        Some(bmp)
     }
 
     /// Decode thumbnails for currently-visible cells that aren't loaded yet.
-    fn load_visible_thumbs(&mut self, hwnd: HWND) {
-        if !self.gallery {
-            return;
+    /// Returns true if any slot changed and a repaint is needed.
+    fn load_visible_thumbs(&mut self, hwnd: HWND) -> bool {
+        if !self.gallery || self.target.is_none() {
+            return false;
         }
         let mut full = RECT::default();
         unsafe {
@@ -705,29 +762,25 @@ impl App {
         let fw = (full.right - full.left) as f32;
         let fh = (full.bottom - full.top) as f32;
         if fw <= 0.0 || fh <= 0.0 {
-            return;
+            return false;
         }
         self.gallery_aspect_scan();
         let cells = gallery_layout(&self.gallery_aspect, fw, GALLERY_ROW_H, GALLERY_GAP);
         let scroll = self.gallery_scroll;
-        let th = GALLERY_ROW_H.round() as u32;
         let to_load: Vec<usize> = cells
             .iter()
             .filter(|c| {
                 let top = c.y - scroll;
                 top + c.h >= 0.0
                     && top <= fh
-                    && matches!(self.gallery_thumbs.get(c.idx), Some(None))
+                    && matches!(self.gallery_thumbs.get(c.idx), Some(Thumb::Pending))
             })
             .map(|c| c.idx)
             .collect();
-        for idx in to_load {
-            if let Some(bmp) = self.load_thumb(idx, th) {
-                if let Some(slot) = self.gallery_thumbs.get_mut(idx) {
-                    *slot = Some(bmp);
-                }
-            }
+        for &idx in &to_load {
+            self.gallery_thumbs[idx] = self.load_thumb(idx, f32::INFINITY, GALLERY_ROW_H);
         }
+        !to_load.is_empty()
     }
 
     fn draw_gallery(&mut self, hwnd: HWND) -> Result<()> {
@@ -780,7 +833,7 @@ impl App {
                     right: c.x + c.w,
                     bottom,
                 };
-                if let Some(Some(bmp)) = self.gallery_thumbs.get(c.idx) {
+                if let Some(Thumb::Ready(bmp)) = self.gallery_thumbs.get(c.idx) {
                     target.DrawBitmap(
                         bmp,
                         Some(&dest),
@@ -790,12 +843,13 @@ impl App {
                     );
                 } else {
                     target.FillRectangle(&dest, &placeholder);
-                    need_thumbs = true;
+                    need_thumbs |=
+                        matches!(self.gallery_thumbs.get(c.idx), Some(Thumb::Pending));
                 }
             }
-            let r = target.EndDraw(None, None);
-            if r.is_err() {
-                self.target = None;
+            if let Err(e) = target.EndDraw(None, None) {
+                self.draw_failed(hwnd, &e);
+                return Ok(());
             }
         }
         if need_thumbs {
@@ -922,8 +976,14 @@ impl App {
         unsafe {
             let _ = GetClientRect(hwnd, &mut full);
         }
+        let mut strip_rect = RECT::default();
+        if self.files.len() > 1 && full.bottom - full.top >= STRIP_H * 3 {
+            strip_rect = RECT { top: full.bottom - STRIP_H, ..full };
+            full.bottom = strip_rect.top;
+        }
         if !self.settings.coverflow_enabled {
             return Layout {
+                strip_rect,
                 main_rect: full,
                 prev_rect: RECT::default(),
                 next_rect: RECT::default(),
@@ -935,6 +995,7 @@ impl App {
         let main_left = full.left + prev_w;
         let main_right = full.right - next_w;
         Layout {
+            strip_rect,
             main_rect: RECT {
                 left: main_left,
                 top: full.top,
@@ -954,10 +1015,6 @@ impl App {
                 bottom: full.bottom,
             },
         }
-    }
-
-    fn image_rect(&self, hwnd: HWND) -> RECT {
-        self.compute_layout(hwnd).main_rect
     }
 
     fn draw_tag_dots(
@@ -1122,17 +1179,19 @@ impl App {
         if fw == 0 || fh == 0 {
             return Ok(());
         }
-        let img_rc = self.image_rect(hwnd);
+        let layout = self.compute_layout(hwnd);
+        let img_rc = layout.main_rect;
         let cw = (img_rc.right - img_rc.left) as u32;
         let ch = (img_rc.bottom - img_rc.top) as u32;
         if cw == 0 || ch == 0 {
             return Ok(());
         }
         self.ensure_target(hwnd, fw, fh)?;
-        if self.bitmap.is_none() {
-            self.load_current()?;
+        if self.bitmap.is_none() && !self.load_failed {
+            self.load_current();
         }
         let target = self.target.as_ref().unwrap();
+        let mut strip_missing = false;
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&D2D1_COLOR_F {
@@ -1142,7 +1201,7 @@ impl App {
                 a: 1.0,
             }));
             let clip_rc = if self.settings.coverflow_enabled {
-                full
+                RECT { bottom: img_rc.bottom, ..full }
             } else {
                 img_rc
             };
@@ -1153,7 +1212,6 @@ impl App {
                 bottom: clip_rc.bottom as f32,
             };
             target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-            let layout = self.compute_layout(hwnd);
             if self.settings.coverflow_enabled {
                 if let Some(prev) = &self.prev_bitmap {
                     self.draw_side_preview(target, prev, self.prev_img, layout.prev_rect, true);
@@ -1175,11 +1233,7 @@ impl App {
             if let Some(bmp) = &self.bitmap {
                 let (iw, ih) = self.img;
                 let (cw_f, ch_f) = (cw as f32, ch as f32);
-                let scale = if self.fit {
-                    (cw_f / iw).min(ch_f / ih).min(1.0)
-                } else {
-                    self.zoom
-                };
+                let scale = self.current_scale(img_rc);
                 let dw = iw * scale;
                 let dh = ih * scale;
                 let dx = (cw_f - dw) * 0.5 + self.pan.0 + img_rc.left as f32;
@@ -1200,26 +1254,76 @@ impl App {
                 let _ = self.draw_flyout(target, img_rc);
             }
             target.PopAxisAlignedClip();
-            let r = target.EndDraw(None, None);
-            if r.is_err() {
-                self.target = None;
-                self.bitmap = None;
-                self.prev_bitmap = None;
-                self.next_bitmap = None;
-                self.neighbors_dirty = true;
+            if layout.strip_rect.right > layout.strip_rect.left {
+                strip_missing = self.draw_strip(target, layout.strip_rect).unwrap_or(false);
+            }
+            if let Err(e) = target.EndDraw(None, None) {
+                self.draw_failed(hwnd, &e);
+                return Ok(());
             }
         }
-        if self.neighbors_dirty && self.bitmap.is_some() {
+        // The image is on screen now; everything else is loaded afterwards.
+        if std::mem::take(&mut self.title_dirty) {
+            if let Some(name) = self.files.get(self.idx).and_then(|p| p.file_name()) {
+                let title: Vec<u16> = name.encode_wide().chain(std::iter::once(0)).collect();
+                unsafe {
+                    let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+                }
+            }
+        }
+        if self.neighbors_dirty {
             unsafe {
                 let _ = PostMessageW(hwnd, WM_USER_LOAD_NEIGHBORS, WPARAM(0), LPARAM(0));
+            }
+        } else if strip_missing {
+            // A timer rather than a posted message: WM_TIMER ranks below input
+            // and WM_PAINT, so browsing never waits for thumbnails.
+            unsafe {
+                SetTimer(hwnd, STRIP_TIMER, USER_TIMER_MINIMUM, None);
             }
         }
         Ok(())
     }
 
+    /// Effective scale of the main image inside `rc`.
+    fn current_scale(&self, rc: RECT) -> f32 {
+        if !self.fit {
+            return self.zoom;
+        }
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        (w / self.img.0).min(h / self.img.1).min(1.0)
+    }
+
+    /// Zoom by `factor`, keeping the image point under client position (x, y)
+    /// fixed. Outside the image area the zoom is centred.
+    fn zoom_at(&mut self, hwnd: HWND, x: i32, y: i32, factor: f32) {
+        let rc = self.compute_layout(hwnd).main_rect;
+        if self.bitmap.is_none() || rc.right <= rc.left || rc.bottom <= rc.top {
+            return;
+        }
+        let old = self.current_scale(rc);
+        let new = (old * factor).clamp(0.05_f32.min(old), 32.0);
+        let at = if pt_in_rect(x, y, &rc) {
+            (
+                x as f32 - (rc.left + rc.right) as f32 * 0.5,
+                y as f32 - (rc.top + rc.bottom) as f32 * 0.5,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        self.pan = zoom_pan(self.pan, at, old, new);
+        self.zoom = new;
+        self.fit = false;
+        // A running drag would otherwise jump back to its old pan origin.
+        if self.drag.is_some() {
+            self.drag = Some((x, y, self.pan.0, self.pan.1));
+        }
+    }
+
     fn load_path(&mut self, path: &PathBuf) {
         self.scan_dir(path);
-        self.bitmap = None;
+        self.go_to(self.idx);
     }
 
     fn expand_to_path(&mut self, target: &PathBuf) {
@@ -1379,11 +1483,19 @@ impl App {
         }
         let n = self.files.len() as i32;
         let i = (self.idx as i32 + dir).rem_euclid(n);
-        self.idx = i as usize;
+        self.go_to(i as usize);
+    }
+
+    /// Make `idx` the current image and drop everything tied to the old one.
+    fn go_to(&mut self, idx: usize) {
+        self.idx = idx;
+        self.title_dirty = true;
         self.bitmap = None;
+        self.load_failed = false;
         self.prev_bitmap = None;
         self.next_bitmap = None;
         self.neighbors_dirty = true;
+        self.reset_fit();
     }
 
     fn reset_fit(&mut self) {
@@ -1464,6 +1576,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_SIZE => {
+                let w = (lp.0 & 0xFFFF) as u32;
                 let h = ((lp.0 >> 16) & 0xFFFF) as u32;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
@@ -1478,8 +1591,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 SWP_NOZORDER,
                             );
                         }
-                        app.target = None;
-                        app.bitmap = None;
+                        // Resizing keeps all bitmaps valid. 0x0 = minimized.
+                        if let (Some(t), true) = (&app.target, w > 0 && h > 0) {
+                            if t.Resize(&D2D_SIZE_U { width: w, height: h }).is_err() {
+                                app.discard_target();
+                            }
+                        }
                     }
                 });
                 let _ = InvalidateRect(hwnd, None, false);
@@ -1496,12 +1613,27 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             m if m == WM_USER_LOAD_THUMBS => {
-                APP.with(|a| {
-                    if let Some(app) = a.borrow_mut().as_mut() {
-                        app.load_visible_thumbs(hwnd);
-                    }
+                let changed = APP.with(|a| {
+                    a.borrow_mut()
+                        .as_mut()
+                        .is_some_and(|app| app.load_visible_thumbs(hwnd))
                 });
-                let _ = InvalidateRect(hwnd, None, false);
+                if changed {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == STRIP_TIMER => {
+                // One batch per tick; the repaint re-arms the timer if needed.
+                let _ = KillTimer(hwnd, STRIP_TIMER);
+                let changed = APP.with(|a| {
+                    a.borrow_mut()
+                        .as_mut()
+                        .is_some_and(|app| app.load_strip_thumbs(hwnd))
+                });
+                if changed {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 LRESULT(0)
             }
             WM_KEYDOWN => {
@@ -1509,6 +1641,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let mut redraw = false;
                 let mut close = false;
                 let mut open_settings = false;
+                let mut print = None;
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
                         if app.gallery {
@@ -1526,6 +1660,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 app.gallery_scroll += 600.0;
                             }
                             redraw = true;
+                        } else if ctrl && key == VK_P.0 {
+                            print = app.files.get(app.idx).cloned().map(|p| (app.wic.clone(), p));
                         } else if key == VK_ESCAPE.0 {
                             close = true;
                         } else if key == VK_LEFT.0 {
@@ -1544,6 +1680,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             open_settings = true;
                         } else if key == VK_C.0 {
                             app.settings.coverflow_enabled = !app.settings.coverflow_enabled;
+                            app.neighbors_dirty = true;
                             let _ = app.settings.save(&tags::exe_dir());
                             redraw = true;
                         } else if key == VK_G.0 {
@@ -1594,6 +1731,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         redraw = true;
                     }
                 }
+                if let Some((wic, path)) = print {
+                    // Modal as well, so also outside the APP borrow.
+                    if let Err(e) = print::print_image(hwnd, &wic, &path) {
+                        let text = to_wide(&format!("Drucken fehlgeschlagen:\n{e}"));
+                        MessageBoxW(
+                            hwnd,
+                            PCWSTR(text.as_ptr()),
+                            w!("qv"),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                }
                 if close {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1604,6 +1753,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) as i16) as f32 / 120.0;
+                // Wheel messages carry screen coordinates.
+                let mut pt = POINT {
+                    x: (lp.0 & 0xFFFF) as i16 as i32,
+                    y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
                         if app.gallery {
@@ -1611,17 +1766,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             app.gallery_scroll -= delta * 100.0;
                             return;
                         }
-                        let cur = if app.fit {
-                            let rc = app.image_rect(hwnd);
-                            let cw = (rc.right - rc.left) as f32;
-                            let ch = (rc.bottom - rc.top) as f32;
-                            (cw / app.img.0).min(ch / app.img.1).min(1.0)
-                        } else {
-                            app.zoom
-                        };
-                        let factor = 1.15_f32.powf(delta);
-                        app.zoom = (cur * factor).clamp(0.05, 32.0);
-                        app.fit = false;
+                        app.zoom_at(hwnd, pt.x, pt.y, 1.15_f32.powf(delta));
                     }
                 });
                 let _ = InvalidateRect(hwnd, None, false);
@@ -1634,22 +1779,28 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let mut redraw = false;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
+                        app.swallow_dblclk = false;
                         if app.gallery {
                             // Click a thumbnail -> open it and leave the gallery.
                             if let Some(idx) = app.gallery_hit(hwnd, x, y) {
-                                app.idx = idx;
                                 app.gallery = false;
-                                app.bitmap = None;
-                                app.neighbors_dirty = true;
-                                app.fit = true;
-                                app.pan = (0.0, 0.0);
+                                app.swallow_dblclk = true;
+                                app.go_to(idx);
                                 redraw = true;
                             }
                             handled = true; // never start a pan-drag in gallery
                             return;
                         }
-                        if app.settings.coverflow_enabled {
-                            let layout = app.compute_layout(hwnd);
+                        let layout = app.compute_layout(hwnd);
+                        if pt_in_rect(x, y, &layout.strip_rect) {
+                            if let Some(idx) = app.strip_hit(layout.strip_rect, x) {
+                                if idx != app.idx {
+                                    app.go_to(idx);
+                                    redraw = true;
+                                }
+                            }
+                            handled = true;
+                        } else if app.settings.coverflow_enabled {
                             if pt_in_rect(x, y, &layout.prev_rect) && app.idx > 0 {
                                 app.step(-1);
                                 handled = true;
@@ -1679,10 +1830,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let x = (lp.0 & 0xFFFF) as i16 as i32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
                 let mut redraw = false;
+                let mut drag = false;
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
-                        if app.settings.coverflow_enabled {
-                            let layout = app.compute_layout(hwnd);
+                        if app.gallery || std::mem::take(&mut app.swallow_dblclk) {
+                            return;
+                        }
+                        let layout = app.compute_layout(hwnd);
+                        if pt_in_rect(x, y, &layout.main_rect) {
+                            // Second press of a quick click-then-drag.
+                            app.drag = Some((x, y, app.pan.0, app.pan.1));
+                            drag = true;
+                        } else if app.settings.coverflow_enabled {
                             if pt_in_rect(x, y, &layout.prev_rect)
                                 || pt_in_rect(x, y, &layout.next_rect)
                             {
@@ -1693,6 +1852,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                 });
+                if drag {
+                    SetCapture(hwnd);
+                }
                 if redraw {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -1705,6 +1867,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
                         if let Some((sx, sy, px, py)) = app.drag {
+                            // Leaving fit mode must not change the visible scale.
+                            let rc = app.compute_layout(hwnd).main_rect;
+                            if app.bitmap.is_some() {
+                                app.zoom = app.current_scale(rc);
+                            }
                             app.pan = (px + (x - sx) as f32, py + (y - sy) as f32);
                             app.fit = false;
                             redraw = true;
@@ -1927,5 +2094,41 @@ mod gallery_tests {
     fn empty_input_yields_no_cells() {
         let cells = gallery_layout(&[], 1000.0, 200.0, 4.0);
         assert!(cells.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::{strip_layout, zoom_pan, STRIP_CELL_W, STRIP_GAP};
+
+    #[test]
+    fn strip_centres_current_and_stays_in_range() {
+        let cells = strip_layout(100, 50, 1000.0);
+        let cur = cells.iter().find(|c| c.0 == 50).unwrap();
+        assert_eq!(cur.1 + STRIP_CELL_W * 0.5, 500.0);
+        for pair in cells.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 1);
+            assert_eq!(pair[1].1 - pair[0].1, STRIP_CELL_W + STRIP_GAP);
+        }
+        // Covers the full width: no further cell would fit on either side.
+        assert!(cells[0].1 <= STRIP_GAP);
+        assert!(cells.last().unwrap().1 + STRIP_CELL_W + STRIP_GAP >= 1000.0);
+    }
+
+    #[test]
+    fn strip_handles_folder_ends() {
+        assert_eq!(strip_layout(3, 0, 1000.0).iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(strip_layout(3, 2, 1000.0).iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(strip_layout(0, 0, 1000.0).is_empty());
+    }
+
+    #[test]
+    fn zoom_keeps_point_under_cursor() {
+        let (pan, at, old, new) = ((10.0, -20.0), (100.0, 50.0), 0.5, 2.0);
+        let p = zoom_pan(pan, at, old, new);
+        // Same image coordinate under the cursor before and after.
+        assert_eq!((at.0 - pan.0) / old, (at.0 - p.0) / new);
+        assert_eq!((at.1 - pan.1) / old, (at.1 - p.1) / new);
+        assert_eq!(zoom_pan((0.0, 0.0), (0.0, 0.0), 1.0, 3.0), (0.0, 0.0));
     }
 }
