@@ -22,12 +22,12 @@ New findings, fixed:
 - `qv foo.jpg` (no directory part) found no other images: `parent()` is `""`, which `read_dir` rejects.
 - A broken current image aborted `render()`: the previous picture stayed on screen and was mistaken for the new one.
 - A comma in a tag name split it into two unknown tags on the next start (`tags.txt` is comma-separated).
+- EXIF orientation was ignored, so portrait phone photos appeared (and printed) sideways.
+- The window title kept the name of the first file while browsing.
 - Dragging a fitted image jumped to the last used zoom level.
 
 New findings, open:
 
-- EXIF orientation is ignored, so portrait phone photos appear (and print) sideways.
-- The window title keeps the name of the first file while browsing.
 - Renaming a tag orphans its assignments; they reference the tag by name.
 - Startup canonicalizes every path in `tags.txt` and the folder's files up to the opened one before the first paint; slow on network drives.
 

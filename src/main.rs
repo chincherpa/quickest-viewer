@@ -258,6 +258,8 @@ struct App {
     strip_thumbs: Vec<Thumb>,
     /// The current file could not be decoded; don't retry on every paint.
     load_failed: bool,
+    /// The window title still names the previous image.
+    title_dirty: bool,
     /// The last click opened an image from the gallery; ignore the double-click
     /// that may follow, it was not aimed at the viewer.
     swallow_dblclk: bool,
@@ -318,6 +320,7 @@ impl App {
             gallery_thumbs: vec![],
             strip_thumbs: vec![],
             load_failed: false,
+            title_dirty: false,
             swallow_dblclk: false,
         };
         a.scan_dir(path);
@@ -559,8 +562,9 @@ impl App {
     fn load_bitmap(&self, idx: usize) -> Result<(ID2D1Bitmap, (f32, f32))> {
         let path = self.files.get(idx).ok_or(E_INVALIDARG)?;
         let target = self.target.as_ref().ok_or(E_FAIL)?;
-        let src = wic::to_pbgra(&self.wic, &wic::open(&self.wic, path)?)?;
-        let (w, h) = wic::size(&src)?;
+        let img = wic::Image::open(&self.wic, path)?;
+        let (w, h) = img.size()?;
+        let src = img.decode(&self.wic, None)?;
         let bmp = unsafe { target.CreateBitmapFromWicBitmap(&src, None)? };
         Ok((bmp, (w as f32, h as f32)))
     }
@@ -606,7 +610,7 @@ impl App {
 
     /// Read width/height ratio from image header only (no pixel decode).
     fn image_aspect(&self, path: &std::path::Path) -> Option<f32> {
-        let (w, h) = wic::size(&wic::open(&self.wic, path).ok()?).ok()?;
+        let (w, h) = wic::Image::open(&self.wic, path).ok()?.size().ok()?;
         Some(w as f32 / h as f32)
     }
 
@@ -630,12 +634,12 @@ impl App {
         let load = || -> Result<ID2D1Bitmap> {
             let path = self.files.get(idx).ok_or(E_INVALIDARG)?;
             let target = self.target.as_ref().ok_or(E_FAIL)?;
-            let src = wic::open(&self.wic, path)?;
-            let (w, h) = wic::size(&src)?;
+            let img = wic::Image::open(&self.wic, path)?;
+            let (w, h) = img.size()?;
             let k = (max_w / w as f32).min(max_h / h as f32);
             let tw = (w as f32 * k).round() as u32;
             let th = (h as f32 * k).round() as u32;
-            let src = wic::to_pbgra(&self.wic, &wic::scale(&self.wic, &src, tw, th)?)?;
+            let src = img.decode(&self.wic, Some((tw, th)))?;
             unsafe { target.CreateBitmapFromWicBitmap(&src, None) }
         };
         load().map_or(Thumb::Failed, Thumb::Ready)
@@ -1259,6 +1263,14 @@ impl App {
             }
         }
         // The image is on screen now; everything else is loaded afterwards.
+        if std::mem::take(&mut self.title_dirty) {
+            if let Some(name) = self.files.get(self.idx).and_then(|p| p.file_name()) {
+                let title: Vec<u16> = name.encode_wide().chain(std::iter::once(0)).collect();
+                unsafe {
+                    let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+                }
+            }
+        }
         if self.neighbors_dirty {
             unsafe {
                 let _ = PostMessageW(hwnd, WM_USER_LOAD_NEIGHBORS, WPARAM(0), LPARAM(0));
@@ -1477,6 +1489,7 @@ impl App {
     /// Make `idx` the current image and drop everything tied to the old one.
     fn go_to(&mut self, idx: usize) {
         self.idx = idx;
+        self.title_dirty = true;
         self.bitmap = None;
         self.load_failed = false;
         self.prev_bitmap = None;

@@ -52,8 +52,8 @@ unsafe fn print_to_dc(hdc: HDC, factory: &IWICImagingFactory, path: &Path) -> Re
     let dpi = (GetDeviceCaps(hdc, LOGPIXELSX), GetDeviceCaps(hdc, LOGPIXELSY));
 
     // Decode before StartDoc so a broken file never produces an empty job.
-    let src = wic::open(factory, path)?;
-    let (iw, ih) = wic::size(&src)?;
+    let img = wic::Image::open(factory, path)?;
+    let (iw, ih) = img.size()?;
     let rotate = (iw > ih) != (page.0 > page.1) && iw != ih;
     let (rw, rh) = if rotate { (ih, iw) } else { (iw, ih) };
     let dest = fit_page((rw, rh), page, dpi);
@@ -61,12 +61,7 @@ unsafe fn print_to_dc(hdc: HDC, factory: &IWICImagingFactory, path: &Path) -> Re
     // No point in spooling more pixels than the printer can put on the page.
     let (tw, th) = if rotate { (dest.3, dest.2) } else { (dest.2, dest.3) };
     let (pw, ph) = (iw.min(tw as u32).max(1), ih.min(th as u32).max(1));
-    let src = if (pw, ph) == (iw, ih) {
-        src
-    } else {
-        wic::scale(factory, &src, pw, ph)?
-    };
-    let src = wic::to_pbgra(factory, &src)?;
+    let src = img.decode(factory, ((pw, ph) != (iw, ih)).then_some((pw, ph)))?;
     let mut pixels = vec![0u8; pw as usize * ph as usize * 4];
     src.CopyPixels(std::ptr::null(), pw * 4, &mut pixels)?;
     let (dib, dw, dh) = to_dib(&pixels, pw as usize, ph as usize, rotate);
