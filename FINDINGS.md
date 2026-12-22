@@ -1,5 +1,36 @@
 # Code Review Findings
 
+## Status (follow-up review, 2026-12-22)
+
+The findings below were re-checked against the code. Line numbers refer to the state before the fixes.
+
+| # | Status |
+|---|---|
+| 1, 9 | Fixed: `WM_SIZE` resizes the render target instead of dropping it, `discard_target()` owns the full invalidation set |
+| 2 | Fixed: `Thumb::{Pending, Failed, Ready}`, repaint only after a change |
+| 3, 10 | Fixed in `WM_LBUTTONDBLCLK` |
+| 4 | Fixed: `go_to()` is used by arrow keys, tree, gallery and filmstrip |
+| 5 | **Open**: `G` still reads every file header on the UI thread |
+| 6 | Error text and README corrected; `F` stays unbound and usable as a tag |
+| 7 | Fixed: `G` is reserved (the key lists are still separate copies) |
+| 8 | Fixed |
+
+From "below the cut": the WIC pipeline now lives once in `src/wic.rs`; the rest is open.
+
+New findings, fixed:
+
+- `qv foo.jpg` (no directory part) found no other images: `parent()` is `""`, which `read_dir` rejects.
+- A broken current image aborted `render()`: the previous picture stayed on screen and was mistaken for the new one.
+- A comma in a tag name split it into two unknown tags on the next start (`tags.txt` is comma-separated).
+- Dragging a fitted image jumped to the last used zoom level.
+
+New findings, open:
+
+- EXIF orientation is ignored, so portrait phone photos appear (and print) sideways.
+- The window title keeps the name of the first file while browsing.
+- Renaming a tag orphans its assignments; they reference the tag by name.
+- Startup canonicalizes every path in `tags.txt` and the folder's files up to the opened one before the first paint; slow on network drives.
+
 **Scope:** merge `7a247ac` (coverflow previews, gallery view, settings dialog, tags) — diff `HEAD~1..HEAD` over `src/main.rs`, `src/settings.rs`, `src/settings_edit.rs`, `src/tags.rs`, `src/app_settings.rs`.
 **Method:** 8 independent finder passes (3 correctness angles, reuse/simplification/efficiency, altitude, conventions) followed by a per-candidate verification pass. Every finding below was **CONFIRMED** by tracing the actual code paths; line numbers refer to the current state of `master`.
 

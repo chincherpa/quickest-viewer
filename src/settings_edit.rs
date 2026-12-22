@@ -16,7 +16,7 @@ const ID_COLOR_BTN: i32 = 2003;
 const ID_OK: i32 = 2004;
 const ID_CANCEL: i32 = 2005;
 
-const RESERVED: &[char] = &['Q', 'B', 'S', 'C'];
+const RESERVED: &[char] = &['Q', 'B', 'S', 'C', 'G'];
 
 thread_local! {
     static CURRENT: RefCell<Option<TagDef>> = RefCell::new(None);
@@ -212,6 +212,10 @@ fn validate(name: &str, shortcut: &str) -> std::result::Result<char, &'static st
     if name.trim().is_empty() {
         return Err("Name darf nicht leer sein.");
     }
+    if name.contains(',') {
+        // tags.txt stores the names comma-separated.
+        return Err("Name darf kein Komma enthalten.");
+    }
     let mut chars = shortcut.chars();
     let first = chars.next().ok_or("Shortcut fehlt.")?;
     if chars.next().is_some() {
@@ -222,7 +226,7 @@ fn validate(name: &str, shortcut: &str) -> std::result::Result<char, &'static st
         return Err("Shortcut: A-Z.");
     }
     if RESERVED.contains(&up) {
-        return Err("Shortcut reserviert (F/B/S).");
+        return Err("Shortcut reserviert (Q/B/S/C/G).");
     }
     Ok(up)
 }
