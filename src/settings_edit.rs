@@ -9,14 +9,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::tags::TagDef;
+use crate::RESERVED_SHORTCUTS;
 
 const ID_NAME: i32 = 2001;
 const ID_SHORTCUT: i32 = 2002;
 const ID_COLOR_BTN: i32 = 2003;
 const ID_OK: i32 = 2004;
 const ID_CANCEL: i32 = 2005;
-
-const RESERVED: &[char] = &['Q', 'B', 'S', 'C'];
 
 thread_local! {
     static CURRENT: RefCell<Option<TagDef>> = RefCell::new(None);
@@ -208,21 +207,26 @@ unsafe fn read_text(hwnd: HWND, id: i32) -> String {
     String::from_utf16_lossy(&buf[..read as usize])
 }
 
-fn validate(name: &str, shortcut: &str) -> std::result::Result<char, &'static str> {
+fn validate(name: &str, shortcut: &str) -> std::result::Result<char, String> {
     if name.trim().is_empty() {
-        return Err("Name darf nicht leer sein.");
+        return Err("Name darf nicht leer sein.".to_string());
     }
     let mut chars = shortcut.chars();
-    let first = chars.next().ok_or("Shortcut fehlt.")?;
+    let first = chars.next().ok_or_else(|| "Shortcut fehlt.".to_string())?;
     if chars.next().is_some() {
-        return Err("Shortcut: nur ein Buchstabe.");
+        return Err("Shortcut: nur ein Buchstabe.".to_string());
     }
     let up = first.to_ascii_uppercase();
     if !up.is_ascii_alphabetic() {
-        return Err("Shortcut: A-Z.");
+        return Err("Shortcut: A-Z.".to_string());
     }
-    if RESERVED.contains(&up) {
-        return Err("Shortcut reserviert (F/B/S).");
+    if RESERVED_SHORTCUTS.contains(&up) {
+        let list: String = RESERVED_SHORTCUTS
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        return Err(format!("Shortcut reserviert ({}).", list));
     }
     Ok(up)
 }
@@ -289,7 +293,7 @@ extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                                 let _ = DestroyWindow(hwnd);
                             }
                             Err(err) => {
-                                let msg_w = to_wide(err);
+                                let msg_w = to_wide(&err);
                                 MessageBoxW(
                                     hwnd,
                                     PCWSTR(msg_w.as_ptr()),
