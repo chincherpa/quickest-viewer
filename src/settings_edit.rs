@@ -211,6 +211,10 @@ fn validate(name: &str, shortcut: &str) -> std::result::Result<char, String> {
     if name.trim().is_empty() {
         return Err("Name darf nicht leer sein.".to_string());
     }
+    if name.contains(',') {
+        // tags.txt stores the names comma-separated.
+        return Err("Name darf kein Komma enthalten.".to_string());
+    }
     let mut chars = shortcut.chars();
     let first = chars.next().ok_or_else(|| "Shortcut fehlt.".to_string())?;
     if chars.next().is_some() {

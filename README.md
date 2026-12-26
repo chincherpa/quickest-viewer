@@ -9,10 +9,15 @@ Ein minimalistischer, extrem schneller Bildbetrachter für Windows, entwickelt i
 *   **Navigation:**
     *   `Links` / `Rechts`: Durch Bilder im aktuellen Ordner blättern.
     *   `R` / `Umschalt+R`: Bild im bzw. gegen den Uhrzeigersinn drehen (nur in der laufenden Sitzung).
-    *   `Mausrad`: Stufenloser Zoom.
+    *   `Mausrad`: Stufenloser Zoom auf die Stelle unter dem Mauszeiger.
     *   `Linksklick + Ziehen`: Panning (Verschieben) des Bildes.
-    *   `F`: Bild an das Fenster anpassen (Reset Fit).
+    *   `Q`: Bild an das Fenster anpassen (Reset Fit).
     *   `B`: Ein- und Ausblenden eines Dateibaum-Panels (Explorer-Ansicht) zur schnellen Navigation im Dateisystem.
+    *   `C`: Coverflow (vorheriges/nächstes Bild an den Seiten) ein/aus.
+    *   `G`: Galerie des aktuellen Ordners.
+    *   `S`: Tags verwalten.
+    *   `Strg+P`: Aktuelles Bild drucken (seitenfüllend, bei Bedarf um 90° gedreht).
+*   **Filmstreifen:** Vorschaubilder des Ordners am unteren Rand, Klick springt zum Bild. Sie werden erst geladen, wenn das eigentliche Bild bereits angezeigt wird.
 *   **Dateiformate:** Unterstützt gängige Formate wie `jpg`, `jpeg` und `png`.
 *   **Native Integration:** Nutzt native Windows-Controls (TreeView) und Win32-APIs für geringsten Overhead.
 
