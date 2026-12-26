@@ -6,8 +6,10 @@ mod settings_edit;
 mod app_settings;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::core::*;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -21,6 +23,7 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::core::PROPVARIANT;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -209,6 +212,7 @@ struct App {
     gallery_scroll: f32,
     gallery_aspect: Vec<f32>,
     gallery_thumbs: Vec<Option<ID2D1Bitmap>>,
+    rotations: HashMap<PathBuf, u8>,
 }
 
 impl App {
@@ -264,9 +268,69 @@ impl App {
             gallery_scroll: 0.0,
             gallery_aspect: vec![],
             gallery_thumbs: vec![],
+            rotations: HashMap::new(),
         };
         a.scan_dir(path);
         Ok(a)
+    }
+
+    fn exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+        let Ok(reader) = (unsafe { frame.GetMetadataQueryReader() }) else {
+            return 1;
+        };
+        let mut value = PROPVARIANT::default();
+        if unsafe { reader.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut value) }.is_err() {
+            return 1;
+        }
+        u16::try_from(&value).unwrap_or(1)
+    }
+
+    fn bitmap_source(
+        &self,
+        frame: &IWICBitmapFrameDecode,
+        manual_rotation: u8,
+    ) -> Result<IWICBitmapSource> {
+        let orientation_transform = match Self::exif_orientation(frame) {
+            2 => WICBitmapTransformFlipHorizontal,
+            3 => WICBitmapTransformRotate180,
+            4 => WICBitmapTransformFlipVertical,
+            5 => WICBitmapTransformOptions(WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0),
+            6 => WICBitmapTransformRotate90,
+            7 => WICBitmapTransformOptions(WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0),
+            8 => WICBitmapTransformRotate270,
+            _ => WICBitmapTransformRotate0,
+        };
+        let mut source: IWICBitmapSource = frame.cast()?;
+        if orientation_transform != WICBitmapTransformRotate0 {
+            let rotator = unsafe { self.wic.CreateBitmapFlipRotator()? };
+            unsafe { rotator.Initialize(&source, orientation_transform)? };
+            source = rotator.cast()?;
+        }
+        let manual_transform = match manual_rotation % 4 {
+            1 => WICBitmapTransformRotate90,
+            2 => WICBitmapTransformRotate180,
+            3 => WICBitmapTransformRotate270,
+            _ => WICBitmapTransformRotate0,
+        };
+        if manual_transform != WICBitmapTransformRotate0 {
+            let rotator = unsafe { self.wic.CreateBitmapFlipRotator()? };
+            unsafe { rotator.Initialize(&source, manual_transform)? };
+            source = rotator.cast()?;
+        }
+        Ok(source)
+    }
+
+    fn rotate_current(&mut self, clockwise: bool) {
+        if let Some(path) = self.files.get(self.idx).cloned() {
+            let rotation = self.rotations.entry(path).or_insert(0);
+            *rotation = if clockwise {
+                (*rotation + 1) % 4
+            } else {
+                (*rotation + 3) % 4
+            };
+            self.fit = true;
+            self.pan = (0.0, 0.0);
+        }
     }
 
     fn create_tree(&mut self, parent: HWND) -> Result<()> {
@@ -511,7 +575,13 @@ impl App {
         };
         let frame = unsafe { decoder.GetFrame(0)? };
         let conv: IWICFormatConverter = unsafe { self.wic.CreateFormatConverter()? };
-        let src: IWICBitmapSource = frame.cast()?;
+        let manual_rotation = self
+            .files
+            .get(self.idx)
+            .and_then(|path| self.rotations.get(path))
+            .copied()
+            .unwrap_or(0);
+        let src = self.bitmap_source(&frame, manual_rotation)?;
         unsafe {
             conv.Initialize(
                 &src,
@@ -556,7 +626,7 @@ impl App {
         .ok()?;
         let frame = unsafe { decoder.GetFrame(0) }.ok()?;
         let conv: IWICFormatConverter = unsafe { self.wic.CreateFormatConverter() }.ok()?;
-        let src: IWICBitmapSource = frame.cast().ok()?;
+        let src = self.bitmap_source(&frame, 0).ok()?;
         unsafe {
             conv.Initialize(
                 &src,
@@ -620,7 +690,8 @@ impl App {
         let frame = unsafe { decoder.GetFrame(0) }.ok()?;
         let mut w = 0u32;
         let mut h = 0u32;
-        unsafe { frame.GetSize(&mut w, &mut h) }.ok()?;
+        let source = self.bitmap_source(&frame, 0).ok()?;
+        unsafe { source.GetSize(&mut w, &mut h) }.ok()?;
         if h == 0 {
             return None;
         }
@@ -660,16 +731,17 @@ impl App {
         }
         .ok()?;
         let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+        let source = self.bitmap_source(&frame, 0).ok()?;
         let mut sw = 0u32;
         let mut sh = 0u32;
-        unsafe { frame.GetSize(&mut sw, &mut sh) }.ok()?;
+        unsafe { source.GetSize(&mut sw, &mut sh) }.ok()?;
         if sw == 0 || sh == 0 {
             return None;
         }
         let th = target_h.max(1);
         let tw = (((sw as f32 / sh as f32) * th as f32).round() as u32).max(1);
         let scaler = unsafe { self.wic.CreateBitmapScaler() }.ok()?;
-        let frame_src: IWICBitmapSource = frame.cast().ok()?;
+        let frame_src = source;
         unsafe {
             scaler.Initialize(&frame_src, tw, th, WICBitmapInterpolationModeFant)
         }
@@ -1173,23 +1245,63 @@ impl App {
                 }
             }
             if let Some(bmp) = &self.bitmap {
-                let (iw, ih) = self.img;
+                let rotation = self
+                    .files
+                    .get(self.idx)
+                    .and_then(|path| self.rotations.get(path))
+                    .copied()
+                    .unwrap_or(0);
+                let (iw, ih) = if rotation % 2 == 0 {
+                    self.img
+                } else {
+                    (self.img.1, self.img.0)
+                };
                 let (cw_f, ch_f) = (cw as f32, ch as f32);
                 let scale = if self.fit {
                     (cw_f / iw).min(ch_f / ih).min(1.0)
                 } else {
                     self.zoom
                 };
-                let dw = iw * scale;
-                let dh = ih * scale;
-                let dx = (cw_f - dw) * 0.5 + self.pan.0 + img_rc.left as f32;
-                let dy = (ch_f - dh) * 0.5 + self.pan.1 + img_rc.top as f32;
+                let dw = self.img.0 * scale;
+                let dh = self.img.1 * scale;
+                let cx = cw_f * 0.5 + self.pan.0 + img_rc.left as f32;
+                let cy = ch_f * 0.5 + self.pan.1 + img_rc.top as f32;
+                let dx = cx - dw * 0.5;
+                let dy = cy - dh * 0.5;
                 let dest = D2D_RECT_F {
                     left: dx,
                     top: dy,
                     right: dx + dw,
                     bottom: dy + dh,
                 };
+                let transform = match rotation {
+                    1 => Matrix3x2 {
+                        M11: 0.0,
+                        M12: -1.0,
+                        M21: 1.0,
+                        M22: 0.0,
+                        M31: cx - cy,
+                        M32: cx + cy,
+                    },
+                    2 => Matrix3x2 {
+                        M11: -1.0,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: -1.0,
+                        M31: cx * 2.0,
+                        M32: cy * 2.0,
+                    },
+                    3 => Matrix3x2 {
+                        M11: 0.0,
+                        M12: 1.0,
+                        M21: -1.0,
+                        M22: 0.0,
+                        M31: cx + cy,
+                        M32: cy - cx,
+                    },
+                    _ => Matrix3x2::identity(),
+                };
+                target.SetTransform(&transform);
                 target.DrawBitmap(
                     bmp,
                     Some(&dest),
@@ -1197,6 +1309,7 @@ impl App {
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
+                target.SetTransform(&Matrix3x2::identity());
                 let _ = self.draw_flyout(target, img_rc);
             }
             target.PopAxisAlignedClip();
@@ -1393,6 +1506,20 @@ impl App {
 
 }
 
+fn file_name_for_title(path: &Path) -> &OsStr {
+    path.file_name().unwrap_or_default()
+}
+
+unsafe fn set_title_from_current(hwnd: HWND, app: &App) {
+    if let Some(path) = app.files.get(app.idx) {
+        let title: Vec<u16> = file_name_for_title(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+    }
+}
+
 thread_local! {
     static APP: RefCell<Option<App>> = RefCell::new(None);
 }
@@ -1530,9 +1657,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             close = true;
                         } else if key == VK_LEFT.0 {
                             app.step(-1);
+                            set_title_from_current(hwnd, app);
                             redraw = true;
                         } else if key == VK_RIGHT.0 {
                             app.step(1);
+                            set_title_from_current(hwnd, app);
+                            redraw = true;
+                        } else if key == VK_R.0 {
+                            let clockwise = GetKeyState(VK_SHIFT.0 as i32) >= 0;
+                            app.rotate_current(clockwise);
                             redraw = true;
                         } else if key == VK_Q.0 {
                             app.reset_fit();
@@ -1557,6 +1690,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 && key != VK_S.0
                                 && key != VK_C.0
                                 && key != VK_G.0
+                                && key != VK_R.0
                             {
                                 let ch = (key as u8) as char;
                                 let tag_name = app
@@ -1643,6 +1777,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 app.neighbors_dirty = true;
                                 app.fit = true;
                                 app.pan = (0.0, 0.0);
+                                set_title_from_current(hwnd, app);
                                 redraw = true;
                             }
                             handled = true; // never start a pan-drag in gallery
@@ -1652,12 +1787,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             let layout = app.compute_layout(hwnd);
                             if pt_in_rect(x, y, &layout.prev_rect) && app.idx > 0 {
                                 app.step(-1);
+                                set_title_from_current(hwnd, app);
                                 handled = true;
                                 redraw = true;
                             } else if pt_in_rect(x, y, &layout.next_rect)
                                 && app.idx + 1 < app.files.len()
                             {
                                 app.step(1);
+                                set_title_from_current(hwnd, app);
                                 handled = true;
                                 redraw = true;
                             }
@@ -1784,6 +1921,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                                         .unwrap_or(false);
                                                     if !same {
                                                         app.load_path(&p);
+                                                        set_title_from_current(hwnd, app);
                                                         redraw = true;
                                                     }
                                                 }
@@ -1888,7 +2026,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod gallery_tests {
-    use super::{gallery_layout, GalleryCell};
+    use super::{file_name_for_title, gallery_layout, GalleryCell};
+    use std::path::Path;
 
     fn cell(c: &GalleryCell) -> (usize, f32, f32, f32, f32) {
         (c.idx, c.x, c.y, c.w, c.h)
@@ -1927,5 +2066,18 @@ mod gallery_tests {
     fn empty_input_yields_no_cells() {
         let cells = gallery_layout(&[], 1000.0, 200.0, 4.0);
         assert!(cells.is_empty());
+    }
+
+    #[test]
+    fn title_uses_the_file_name_only() {
+        assert_eq!(
+            file_name_for_title(Path::new(r"C:\images\sunset.jpg")),
+            "sunset.jpg"
+        );
+    }
+
+    #[test]
+    fn title_is_empty_when_path_has_no_file_name() {
+        assert_eq!(file_name_for_title(Path::new("")), "");
     }
 }

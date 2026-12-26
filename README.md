@@ -8,6 +8,7 @@ Ein minimalistischer, extrem schneller Bildbetrachter für Windows, entwickelt i
 *   **Minimalismus:** Keine komplexen Menüs oder Overlays. Der Fokus liegt rein auf dem Bild.
 *   **Navigation:**
     *   `Links` / `Rechts`: Durch Bilder im aktuellen Ordner blättern.
+    *   `R` / `Umschalt+R`: Bild im bzw. gegen den Uhrzeigersinn drehen (nur in der laufenden Sitzung).
     *   `Mausrad`: Stufenloser Zoom.
     *   `Linksklick + Ziehen`: Panning (Verschieben) des Bildes.
     *   `F`: Bild an das Fenster anpassen (Reset Fit).
